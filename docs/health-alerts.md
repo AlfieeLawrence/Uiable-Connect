@@ -1,6 +1,6 @@
 ---
 title: Health and alerts
-description: Read-only health checks and threshold alerts with system notifications.
+description: Read-only health checks, threshold alerts with system notifications, and Uiable's alerts with acknowledge.
 order: 41
 slug: health-alerts
 ---
@@ -35,6 +35,19 @@ Define rules per server for CPU, RAM, disk, load, swap, and disconnects:
 - Cooldown between notifications  
 
 Rules are saved per server. They are evaluated **only while Connect is running and connected**. You get a **system notification** plus an in-app message. In the Docker web UI, allow **browser notifications** when prompted.
+
+## Uiable alerts
+
+When [Uiable](install-uiable.md) runs on the server, the top of the **Alerts** tab lists the alerts Uiable fired (disk, CPU, services, backups, certificates and so on), newest first, with how many are still open. New ones also show up in the notification bell.
+
+To **acknowledge** alerts from Connect (one, the ones you tick, or all), add a Uiable API token:
+
+1. In Uiable, open **Settings → API tokens** and create a token with the **admin** role and full scope (a read-only token can list but not acknowledge).
+2. In Connect, click **Add a Uiable API token** on the Alerts tab and paste it. Connect checks it against Uiable before saving it, encrypted, with that server. **Token…** changes or removes it.
+
+Connect talks to Uiable over your SSH connection on the server's loopback (`curl`, or `node` inside the `uiable` container if curl is missing). The token goes on stdin, never on a command line. Acknowledging is recorded in Uiable's audit log.
+
+Without a token, on the phone app, or on Uiable older than 1.2.9, the list is **read-only**, read from Uiable's data directory. Tick **Show acknowledged** to see alerts already dealt with, and who acknowledged them.
 
 ## History
 

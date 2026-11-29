@@ -1,6 +1,6 @@
 {
   "name": "Uiable Connect",
-  "versionHint": "1.4.12",
+  "versionHint": "1.4.13",
   "repository": "https://github.com/AlfieeLawrence/Uiable-Connect",
   "releases": "https://github.com/AlfieeLawrence/Uiable-Connect/releases",
   "companion": "https://github.com/AlfieeLawrence/uiable",
@@ -57,7 +57,7 @@
     },
     {
       "title": "Connections",
-      "description": "Add and edit SSH, Telnet, and serial connections; find hosts on your network.",
+      "description": "Add and edit SSH, Telnet, and serial connections, jump hosts, SSH keys and agents, ssh config import, test auth, and find hosts on your network.",
       "order": 20,
       "slug": "connections",
       "path": "docs/connections.md"
@@ -78,14 +78,14 @@
     },
     {
       "title": "Port forwards",
-      "description": "Built-in Uiable dashboard tunnel and custom SSH local forwards.",
+      "description": "Built-in Uiable dashboard tunnel, custom local and remote SSH forwards, and how forwards behave in the background on phones.",
       "order": 32,
       "slug": "port-forwards",
       "path": "docs/port-forwards.md"
     },
     {
       "title": "Docker on the server",
-      "description": "Open a shell inside a running container from the Terminal tab.",
+      "description": "See running and stopped containers, start, restart, pause, resume or recreate them, manage images and compose stacks, and open a shell from the Terminal tab.",
       "order": 33,
       "slug": "docker",
       "path": "docs/docker.md"
@@ -99,7 +99,7 @@
     },
     {
       "title": "Health and alerts",
-      "description": "Read-only health checks and threshold alerts with system notifications.",
+      "description": "Read-only health checks, threshold alerts with system notifications, and Uiable's alerts with acknowledge.",
       "order": 41,
       "slug": "health-alerts",
       "path": "docs/health-alerts.md"
@@ -117,6 +117,13 @@
       "order": 43,
       "slug": "themes",
       "path": "docs/themes.md"
+    },
+    {
+      "title": "Security and sign-in",
+      "description": "How saved passwords are protected, the desktop master password, web sign-in sessions and 2FA, one-time-code prompts, and verified Uiable installs.",
+      "order": 44,
+      "slug": "security",
+      "path": "docs/security.md"
     },
     {
       "title": "Troubleshooting",

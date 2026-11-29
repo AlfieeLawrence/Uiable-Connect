@@ -33,11 +33,11 @@ Releases ship from GitHub Actions on each version tag: [Releases](https://github
 
 On desktop you can also use **Find on my network** while adding a connection, or **Import ~/.ssh/config** on the desktop app.
 
-Secrets are stored encrypted: Windows DPAPI / Electron safeStorage on desktop, Keystore / Keychain on mobile, and a volume key (or `UC_SECRET`) in Docker.
+Secrets are stored encrypted: Windows DPAPI / Electron safeStorage on desktop (or a master password when no keyring exists; see [Security](security.md)), Keystore / Keychain on mobile, and a volume key (or `UC_SECRET`) in Docker.
 
 ## What you can do next
 
-- Open several **terminal** tabs, attach to **tmux**, or jump into a running **Docker** container shell — see [Terminal](terminal.md) and [Docker](docker.md).
+- Open several **terminal** tabs, attach to **tmux**, or jump into a **Docker** container shell (stopped containers can be started first) — see [Terminal](terminal.md) and [Docker](docker.md).
 - Browse and edit files over **SFTP** — [Files](files-sftp.md).
 - Forward ports (including the built-in Uiable dashboard forward) — [Port forwards](port-forwards.md).
 - Install or update Uiable on the server from Connect — [Install Uiable](install-uiable.md).

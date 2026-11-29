@@ -1,6 +1,9 @@
-// Parser tests for src/health.js with canned server output (no SSH needed): node test/health.test.js
+'use strict';
+// Parser tests for src/health.js with canned server output (no SSH needed)
 const { parseHealth } = require('../src/health.js');
-const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.exitCode = 1; };
+const test = require('node:test'), assert = require('node:assert');
+const ok = (c, m) => assert.ok(c, m);
+test('health parser handles canned server output and missing tools', () => {
 const out = `@@meta
 root= sudo=sudo -n
 @@ports
@@ -52,3 +55,4 @@ ok(g('units').status === 'warn' && g('units').details[0] === 'nginx.service', 'f
 const r2 = parseHealth('@@meta\nroot= sudo=\n@@ports\nTOOL=none\n@@fw\n@@upd\nPM=dnf\nP bash.x86_64 5.2-1 updates\nS FEDORA-2026-1 Important/Sec. bash-5.2-1\n@@reboot\nNR=1\n@@docker\nNODOCKER\n@@ssh\nSRC=none\n@@df\n@@dfi\n@@units\nNOSYSTEMD\n@@end\n');
 const g2 = id => r2.items.find(i => i.id === id);
 ok(g2('fw').status === 'warn' && g2('ports').status === 'unknown' && g2('upd').status === 'fail' && g2('reboot').status === 'warn' && g2('docker').status === 'ok' && g2('ssh').status === 'unknown' && g2('units').status === 'unknown', 'missing tools handled gracefully');
+});

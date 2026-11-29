@@ -82,11 +82,23 @@ SSH runs natively: JSch on Android and SwiftNIO SSH (Citadel) on iOS. Passwords 
 
 Mobile limitations:
 - Host keys are accepted without checking, the same as on desktop.
-- iOS pauses forwards while the app is in the background, so keep it open while you use a forwarded port.
+- Android keeps forwards running in the background (with a notification). iOS pauses them in the background and re-opens them when you return to the app.
+- Jump hosts work on both. Remote forwards and one-time-code (keyboard-interactive) prompts work on Android; not yet on iOS. Serial is desktop-only.
 - On iOS, use ed25519 keys or a password. RSA keys are refused by modern OpenSSH servers there, and PEM keys must be converted first with `ssh-keygen -p -f key`.
 - Downloads are held in memory before the share sheet opens, so very large files (hundreds of MB) are better fetched on desktop.
 
 ## Changelog
+
+### 1.4.13
+- **Security:** web sign-in sessions with per-device sign-out and optional 2FA (`UC_TOTP_SECRET`), stricter host and proxy-header checks, secrets encrypted at rest everywhere, and verified (checksummed) Uiable installs. See [Security](docs/security.md).
+- **One-time codes and Duo:** keyboard-interactive prompts the saved password can't answer open a dialog with the server's question (desktop, Docker web and now Android).
+- **Automatic reconnect:** dropped SSH connections reconnect on their own with backoff, reopen your terminal tabs and restart running forwards. A banner shows progress, with Reconnect now and Cancel.
+- **Cancel and resume transfers:** cancel an upload or download and keep the partial file to resume later; transfers are much faster.
+- **SSH keys:** a key vault (generate ed25519, import, copy or save the public key), one-click install on a server with a switch to key sign-in, ssh-agent / Windows agent / Pageant sign-in, and importing an OpenSSH config file on every platform.
+- **Docker:** recreate any container with the same settings (with rollback), an Images view (pull, remove, prune unused) and a Stacks view for docker compose projects (up, stop, restart, pull & redeploy, down).
+- **Uiable alerts in Connect:** Uiable's fired alerts at the top of the Alerts tab, with acknowledge (one, selected or all) using a Uiable API token. Read-only without a token or on older Uiable.
+- **Phones:** jump hosts on Android and iOS; on Android, remote forwards and forwards that keep running in the background (with a notification); iOS re-opens forwards when you come back to the app. Serial shows as unavailable on phones, with the reason.
+- Passwordless sudo is detected, so Connect doesn't ask for a sudo password it doesn't need.
 
 ### 1.4.12
 - **Install Uiable asks twice.** A fresh install now needs two separate confirmations: first what will be installed (a privileged container with host access, the port, and the image download), then typing the server name or `INSTALL` and pressing a red Install button. Escape or clicking outside cancels; nothing runs until both are confirmed.
@@ -97,7 +109,7 @@ Mobile limitations:
 - **Capital letters fixed in the terminal.** Shift and Caps Lock capitals, spaces, £ and AltGr characters no longer go missing on Windows.
 - **Docker web version fixes:** the Docker button works, the notice bar no longer covers the tabs, toolbars line up, no gap is left when the Uiable tab is hidden, a ☰ server list at phone widths, and **Open here** loads Uiable inside the tab (needs Connect on plain http).
 - **Command palette:** Ctrl+K (⌘K on Mac), or Ctrl+Shift+K while typing in the terminal, to jump to any server, tab, container or setting, plus keyboard shortcuts (press ? for the list).
-- **Containers tab:** live list with CPU / memory sparklines, and a page per container with live logs, stats, environment (masked until revealed), ports, mounts, start / stop with Undo, restart and redeploy.
+- **Containers tab:** live list of running and stopped containers (running first, with counts and the full Docker status such as `Exited (1) 5 minutes ago`) with CPU / memory sparklines, and a page per container with live logs, stats, environment (masked until revealed), ports, mounts, start / stop with Undo, restart (also for stopped containers), pause / resume and redeploy. The Terminal **Docker** button lists stopped containers too and offers to start one before opening its shell.
 - **Expandable graphs:** click an Overview graph for a full view with 1h / 6h / 24h / 7d ranges and min / average / max; longer ranges use Uiable's stored history when it is installed.
 - **Nicer everyday UI:** loading placeholders and friendly empty screens, Undo toasts instead of "are you sure?" for safe actions (typed confirmation for destructive ones), a notifications bell, live health dots in the server list, swipe between tabs and bigger touch targets on phones, a first-run tour and a getting-started checklist.
 - **Accessibility:** full keyboard navigation, visible focus rings, screen-reader labels and contrast fixes.

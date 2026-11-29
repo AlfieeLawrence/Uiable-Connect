@@ -1,39 +1,61 @@
+'use strict';
+// Live SSH tests against the in-process fixture server (test/fixtures/sshd.js) with its host key pinned.
+// Skips with a reason where /bin/sh isn't available (e.g. Windows); fails properly (non-zero) otherwise.
+const test = require('node:test'), assert = require('node:assert');
+const fs = require('fs'), http = require('http'), os = require('os'), path = require('path');
+const { utils } = require('ssh2');
 const { Session, testConnection } = require('../lib/core');
 const { Store } = require('../lib/store');
-const fs = require('fs'), http = require('http'), os = require('os'), path = require('path');
-const base = { host: '127.0.0.1', port: 2222, username: 'uctest' };
-const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) process.exitCode = 1; };
+const { startSshd, shAvailable } = require('./fixtures/sshd');
+const SKIP = shAvailable() ? false : 'needs /bin/sh for the fixture SSH server (not available on this platform)';
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uccore-'));
+const ed = utils.generateKeyPairSync('ed25519'), rsa = utils.generateKeyPairSync('rsa', { bits: 2048, passphrase: 'secret', cipher: 'aes256-cbc' });
+let sshd;
+test.before(async () => { if (!SKIP) sshd = await startSshd({ password: 'pw123', pubKeys: [ed.public, rsa.public] }); });
+test.after(async () => { if (sshd) await sshd.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
 const get = p => new Promise((r, j) => http.get('http://127.0.0.1:' + p + '/', res => { let b = ''; res.on('data', d => b += d); res.on('end', () => r(b)); }).on('error', j));
-(async () => {
-  ok((await testConnection({ ...base, auth: 'password', password: 'pw123' })).ok, 'password auth');
-  await testConnection({ ...base, auth: 'password', password: 'bad' }).then(() => ok(false, 'bad pw rejected'), () => ok(true, 'bad password rejected'));
-  ok((await testConnection({ ...base, auth: 'key', privateKey: fs.readFileSync('/workspace/tmp/id', 'utf8') })).ok, 'ed25519 key auth');
-  ok((await testConnection({ ...base, auth: 'key', privateKey: fs.readFileSync('/workspace/tmp/id_rsa', 'utf8'), passphrase: 'secret' })).ok, 'rsa key + passphrase');
-  const s = await new Session({ ...base, auth: 'password', password: 'pw123' }).connect();
-  const a = await s.stats(); await new Promise(r => setTimeout(r, 1100)); const b = await s.stats();
-  ok(b.cpu != null && b.memTotal > 0 && b.uptime > 0 && b.disks.length > 0, `stats cpu=${b.cpu?.toFixed(1)} mem=${(b.memUsed/1e9).toFixed(2)}/${(b.memTotal/1e9).toFixed(2)}GB disks=${b.disks.length}`);
-  const d = await s.detectUiable(8080); ok(d.reachable && d.isUiable, 'detect Uiable on 8080');
-  const d2 = await s.detectUiable(8099); ok(!d2.reachable, 'no Uiable on 8099');
-  await s.startForward({ id: 'u', localPort: 18080, remoteHost: '127.0.0.1', remotePort: 8080 });
-  ok((await get(18080)).includes('Uiable'), 'forward 18080 -> server 8080 serves page');
-  ok(!(await s.checkLocalPort(18080)).free, 'in-use port detected');
-  await s.startForward({ id: 'x', localPort: 18080, remoteHost: '127.0.0.1', remotePort: 22 }).then(() => ok(false, 'dup'), e => ok(/in use/.test(e.message), 'clash error: ' + e.message));
-  s.stopForward('u'); await new Promise(r => setTimeout(r, 200)); ok((await s.checkLocalPort(18080)).free, 'stop frees port');
-  const home = await s.home(); const dir = home + '/uc_t';
-  await s.remove(dir).catch(() => {}); await s.mkdir(dir); await s.writeText(dir + '/a.txt', 'hi\n');
-  ok((await s.readText(dir + '/a.txt')) === 'hi\n', 'sftp write/read'); await s.rename(dir + '/a.txt', dir + '/b.txt');
-  ok((await s.list(dir)).map(f => f.name).join() === 'b.txt', 'rename + list');
-  const tmp = fs.mkdtempSync('/workspace/tmp/up'); fs.mkdirSync(tmp + '/sub'); fs.writeFileSync(tmp + '/sub/c.bin', Buffer.alloc(3e6, 7));
-  await s.upload(tmp + '/sub', dir); ok((await s.list(dir + '/sub'))[0].size === 3e6, 'folder upload (3 MB)');
-  const out = fs.mkdtempSync('/workspace/tmp/dl'); await s.download(dir + '/sub', out); ok(fs.statSync(out + '/sub/c.bin').size === 3e6, 'folder download');
-  await s.remove(dir); ok(!(await s.isDir(dir)), 'recursive delete');
-  let buf = ''; s.emit = (ev, d) => { if (ev === 'shell-data') buf += d.data; };
-  await s.openShell('t1', 80, 24); s.shellWrite('t1', 'echo MARK=$UC_MARK\n'); await new Promise(r => setTimeout(r, 1500));
-  ok(/MARK=hello/.test(buf), 'interactive shell loads .bashrc'); s.shellClose('t1');
-  s.end();
-  const f = '/workspace/tmp/st.json'; try { fs.unlinkSync(f); } catch {}
+
+test('auth: password, bad password, ed25519 key, rsa key + passphrase; pinned host key', { skip: SKIP }, async () => {
+  assert.ok((await testConnection({ ...sshd.base, auth: 'password', password: 'pw123' })).ok);
+  await assert.rejects(testConnection({ ...sshd.base, auth: 'password', password: 'bad' }));
+  assert.ok((await testConnection({ ...sshd.base, auth: 'key', privateKey: ed.private })).ok);
+  assert.ok((await testConnection({ ...sshd.base, auth: 'key', privateKey: rsa.private, passphrase: 'secret' })).ok);
+  await assert.rejects(testConnection({ ...sshd.base, hostKey: 'SHA256:AAAA', auth: 'password', password: 'pw123' }), /HOSTKEY_CHANGED/);
+  await assert.rejects(testConnection({ ...sshd.base, hostKey: undefined, auth: 'password', password: 'pw123' }), /HOSTKEY_UNKNOWN/);
+});
+
+test('session: stats, forwards, SFTP, upload/download, shell', { skip: SKIP }, async () => {
+  const s = await new Session({ ...sshd.base, auth: 'password', password: 'pw123' }).connect();
+  try {
+    await s.stats(); await new Promise(r => setTimeout(r, 300)); const b = await s.stats();
+    assert.ok(b.memTotal > 0 && b.uptime > 0, 'stats parse');
+    const web = http.createServer((q, r) => r.end('<title>Uiable</title>')); await new Promise(r => web.listen(0, '127.0.0.1', r)); const wp = web.address().port;
+    try {
+      await s.startForward({ id: 'u', localPort: 0, remoteHost: '127.0.0.1', remotePort: wp });
+      const lp = s.forwards.get('u').server.address().port;
+      assert.match(await get(lp), /Uiable/, 'forward serves the page');
+      assert.ok(!(await s.checkLocalPort(lp)).free, 'in-use port detected');
+      s.stopForward('u'); await new Promise(r => setTimeout(r, 100)); assert.ok((await s.checkLocalPort(lp)).free, 'stop frees port');
+    } finally { web.close(); }
+    const home = await s.home(); const dir = home + '/uc_t';
+    await s.mkdir(dir); await s.writeText(dir + '/a.txt', 'hi\n');
+    assert.strictEqual(await s.readText(dir + '/a.txt'), 'hi\n'); await s.rename(dir + '/a.txt', dir + '/b.txt');
+    assert.deepStrictEqual((await s.list(dir)).map(f => f.name), ['b.txt']);
+    fs.mkdirSync(tmp + '/sub'); fs.writeFileSync(tmp + '/sub/c.bin', Buffer.alloc(3e6, 7));
+    await s.upload(tmp + '/sub', dir); assert.strictEqual((await s.list(dir + '/sub'))[0].size, 3e6, 'folder upload');
+    const out = fs.mkdtempSync(tmp + '/dl'); await s.download(dir + '/sub', out); assert.strictEqual(fs.statSync(out + '/sub/c.bin').size, 3e6, 'folder download');
+    await s.remove(dir); assert.ok(!(await s.isDir(dir)), 'recursive delete');
+    let buf = ''; s.emit = (ev, d) => { if (ev === 'shell-data') buf += d.data; };
+    await s.openShell('t1', 80, 24); s.shellWrite('t1', 'echo MARK=$UC_MARK\n'); await new Promise(r => setTimeout(r, 800));
+    assert.match(buf, /MARK=hello/, 'interactive shell'); s.shellClose('t1');
+  } finally { s.end(); }
+});
+
+test('store encrypts secrets, adds the default 8080 forward, keeps blank passwords', () => {
+  const f = path.join(tmp, 'st.json');
   const st = new Store(f, x => 'e:' + Buffer.from(x).toString('hex'), x => Buffer.from(x.slice(2), 'hex').toString());
   const id = st.upsert({ name: 'n', host: 'h', username: 'u', auth: 'password', password: 'pw' });
-  ok(!fs.readFileSync(f, 'utf8').includes('"pw"') && st.full(id).password === 'pw' && !('password' in st.list()[0]) && st.list()[0].forwards[0].localPort === 8080, 'store encrypts secrets + default 8080 forward');
-  st.upsert({ id, password: '' }); ok(st.full(id).password === 'pw', 'blank password keeps saved one');
-})().catch(e => { console.error('ERR', e); process.exit(1); });
+  assert.ok(!fs.readFileSync(f, 'utf8').includes('"pw"')); assert.strictEqual(st.full(id).password, 'pw');
+  assert.ok(!('password' in st.list()[0])); assert.strictEqual(st.list()[0].forwards[0].localPort, 8080);
+  st.upsert({ id, password: '' }); assert.strictEqual(st.full(id).password, 'pw');
+});

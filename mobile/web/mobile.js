@@ -41,8 +41,8 @@
     row.addEventListener('pointerdown', e => e.preventDefault()); // keep the on-screen keyboard open
     row.onclick = e => { const b = e.target.closest('button'); if (!b) return; const k = decodeURIComponent(b.dataset.s);
       if (k === 'ctrl') return setCtrl(!ctrl);
-      if (k === 'paste') { const t = S(cur()).terms.find(t => t.sid === S(cur()).activeTerm); if (t) navigator.clipboard.readText().then(x => x && t.term.paste(x), () => toast('Clipboard not available', true)); return; }
-      const u = S(cur()); const sid = u.activeTerm; if (!sid) return; send0('shell:write', cur(), sid, k); u.terms.find(t => t.sid === sid)?.term.focus(); };
+      if (k === 'paste') { const g = curTG(cur()); const t = g.terms.find(t => t.sid === g.activeTerm); if (t) navigator.clipboard.readText().then(x => x && t.term.paste(x), () => toast('Clipboard not available', true)); return; }
+      const u = curTG(cur()); const sid = u.activeTerm; if (!sid) return; send0('shell:write', cur(), sid, k); u.terms.find(t => t.sid === sid)?.term.focus(); };
     v.querySelector('.termwrap').append(row);
   }
 
@@ -52,9 +52,9 @@
       const dl = fp.querySelector('[data-r="dl"]'); if (!dl || fp.querySelector('#upl')) return;
       const b = document.createElement('button'); b.className = 'sm primary'; b.id = 'upl'; b.textContent = '⇪ Upload'; dl.before(b);
       b.onclick = () => { const i = document.createElement('input'); i.type = 'file'; i.multiple = true;
-        i.onchange = async () => { const f = [...i.files]; if (!f.length) return; const F1 = S(cur()).f1; if (F1.useSudo && typeof ensureSudoForFiles === 'function') { try { await ensureSudoForFiles(cur()); } catch (e) { return toast(e.message, true); } } await uc.call('fs:upload', cur(), f, F1.cwd, F1.useSudo || undefined).then(() => toast(`Uploaded ${f.length} item(s)`), e => toast(e.message, true)); fp.querySelector('[data-r="rf"]').click(); }; i.click(); };
+        i.onchange = async () => { const f = [...i.files]; if (!f.length) return; const F1 = curFS(cur()).f1; if (F1.useSudo && typeof ensureSudoForFiles === 'function') { try { await ensureSudoForFiles(cur()); } catch (e) { return toast(e.message, true); } } await uc.call('fs:upload', cur(), f, F1.cwd, F1.useSudo || undefined).then(() => toast(`Uploaded ${f.length} item(s)`), e => toast(e.message, true)); fp.querySelector('[data-r="rf"]').click(); }; i.click(); };
       const fl = fp.querySelector('[data-r="fl"]');
-      fl.addEventListener('click', e => { const r = e.target.closest('tr[data-i]'); if (r && r.classList.contains('sel') && S(cur()).f1.sel.size === 1) { e.stopImmediatePropagation(); r.ondblclick(); } }, true);
+      fl.addEventListener('click', e => { const r = e.target.closest('tr[data-i]'); if (r && r.classList.contains('sel') && curFS(cur()).f1.sel?.size === 1) { e.stopImmediatePropagation(); r.ondblclick(); } }, true);
     });
     const hint = v.querySelector('.fpane > p.muted'); if (hint && !hint.dataset.mob) hint.dataset.mob = '1', hint.textContent = 'Tap to select · tap again to open or edit · Upload picks from Photos/Files';
   }

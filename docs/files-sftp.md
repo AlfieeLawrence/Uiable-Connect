@@ -30,6 +30,15 @@ Downloads and server → server copies of root-only paths are copied as root int
 
 The sudo password is never put on the command line and is never written to History. Prefer a dedicated sudo password over reusing the login password when you can.
 
+## Cancel and resume transfers
+
+Uploads and downloads show a progress pill with **✕**. For uploads and downloads (not server-to-server copies) cancelling asks what to do with what's been sent so far:
+
+- **Delete partial file** removes it.
+- **Keep to resume** leaves it as `<name>.ucpart` next to the destination. Transfer the same file to the same place again and Connect continues from where it stopped, after checking that the end of the partial file matches the source. If it doesn't match, it starts again from the beginning.
+
+Files are written as `<name>.ucpart` and renamed when complete, so a half-finished transfer never replaces a good file. In the Docker/web app, downloads stream with progress in the page; files over 1.5 GB are handed to the browser's own downloader instead. Resuming web uploads needs a secure context (`localhost` or HTTPS). Transfers with **Use sudo** don't resume, and on desktop they can't be cancelled yet.
+
 ## Two panes (between servers)
 
 **Two panes** opens a second file pane for another connected server. Drag files between them; Connect relays the copy through the app (nothing needs a temporary file on disk for the relay path). With **Use sudo** on either pane, the copy reads (source) and/or writes (destination) as root.

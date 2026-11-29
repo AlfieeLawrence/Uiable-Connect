@@ -77,7 +77,7 @@ function vAlerts(s, u, v) {
     return `<span class="muted small">Now <b>${esc(val)}</b>${m.where ? ' on ' + esc(m.where) : ''} · threshold ${r.threshold}${meta.unit}${last}</span>`;
   };
   const enabledN = rules.filter(r => r.enabled).length;
-  v.innerHTML = `<div class="card alerts"><div class="row" style="margin-bottom:8px;align-items:flex-start"><div class="grow"><div class="card-title">Alerts</div>
+  v.innerHTML = `<div id="uiAl" data-srv="${esc(s.id)}"></div><div class="card alerts"><div class="row" style="margin-bottom:8px;align-items:flex-start"><div class="grow"><div class="card-title">Alerts</div>
       <p class="muted small" style="margin:4px 0 0">Rules are checked about every 10 s while Connect is open and this server is connected. You get a system notification and an in-app toast.</p></div>
       <div class="row" style="gap:6px;flex-wrap:wrap"><span class="pill small">${enabledN} on</span><button class="sm" id="aTest">Test</button><button class="sm" id="aReset">Defaults</button></div></div>
     <div class="alist">${rules.map((r, i) => { const m = ALERT_METRICS[r.metric]; return `<div class="arule ${r.enabled ? '' : 'off'}" data-i="${i}">
@@ -91,14 +91,15 @@ function vAlerts(s, u, v) {
       </div>`}
     </div>`; }).join('')}</div>
     <p class="muted small" style="margin:12px 0 0">Tip: turn a rule on, then leave Home open so stats keep flowing — or any other tab while connected. ${s.connected ? '' : 'Connect this server to start checking.'}</p></div>`;
+  const ua = v.querySelector('#uiAl'); if (ua && typeof UIA !== 'undefined') UIA.render(s, u, ua);
   const persist = async () => { await call('servers:alerts', s.id, rules); s.alerts = rules; };
   v.querySelectorAll('[data-k]').forEach(inp => inp.onchange = async () => { const r = rules[inp.closest('.arule').dataset.i];
     r[inp.dataset.k] = inp.type === 'checkbox' ? inp.checked : inp.type === 'number' ? Math.max(0, Number(inp.value) || 0) : inp.value;
     inp.closest('.arule').classList.toggle('off', !r.enabled); delete (alertState[s.id] || {})[r.id];
     if (inp.dataset.k === 'enabled' && r.enabled) uc.call('notify:permission').catch(() => {});
     await persist(); vAlerts(s, u, v); });
-  $('#aReset').onclick = async () => { rules.splice(0, rules.length, ...defaultAlerts()); await persist(); vAlerts(s, u, v); };
-  $('#aTest').onclick = async () => { await uc.call('notify:permission').catch(() => {}); raiseAlert(s, 'Test notification: alerts are working'); };
+  $('#aReset', v).onclick = async () => { rules.splice(0, rules.length, ...defaultAlerts()); await persist(); vAlerts(s, u, v); };
+  $('#aTest', v).onclick = async () => { await uc.call('notify:permission').catch(() => {}); raiseAlert(s, 'Test notification: alerts are working'); };
 }
 function raiseAlert(s, msg) {
   toast(`⚠ ${s.name || s.host}: ${msg}`, true);

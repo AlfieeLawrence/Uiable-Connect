@@ -289,7 +289,7 @@ const UX = (() => {
     add('Actions', 'Quick connect…', () => quickDialog(), { ico: 'bolt', kw: 'one-off temporary' });
     if (cs && !cs.connected) add('Actions', `Connect to ${cs.name || cs.host}`, () => connect(cs.id), { ico: 'play' });
     if (cs && cs.connected) {
-      add('Actions', 'New terminal tab', () => { openSrvTab(cs, 'terminal'); setTimeout(() => S(cs.id).newT && S(cs.id).newT(), 300); }, { ico: 'term', hint: MOD + ' T' });
+      add('Actions', 'New terminal tab', () => { openSrvTab(cs, 'terminal'); setTimeout(() => { const g = curTG(cs.id); g.newT && g.newT(); }, 300); }, { ico: 'term', hint: MOD + ' T' });
       add('Actions', `Disconnect ${cs.name || cs.host}`, () => document.querySelector('.pane.focus #disc, #disc')?.click(), { ico: 'x' });
     }
     if (!ON_MOBILE && panes.length < 2 && cs) add('Actions', 'Split view (two panes)', () => document.querySelector('#psplit')?.click(), { ico: 'map' });
@@ -304,16 +304,16 @@ const UX = (() => {
     if (cs) for (const t of TABS(cs)) add('Go to', `${TAB_LABEL[t] || t}`, () => openSrvTab(cs, t), { ico: TAB_ICO[t], sub: cs.name || cs.host, hint: 'Alt ' + (TABS(cs).indexOf(t) + 1) });
     for (const s of servers) if (s.connected && (!cs || s.id !== cs.id)) for (const t of TABS(s)) add('Go to', `${s.name || s.host} › ${TAB_LABEL[t] || t}`, () => openSrvTab(s, t), { ico: TAB_ICO[t] });
     // open terminal tabs
-    for (const s of servers) { const u = st[s.id]; if (!u || !u.terms) continue;
-      u.terms.forEach((t, i) => add('Terminal tabs', `${t.label || 'Tab ' + (i + 1)}${t.sudo ? ' (' + t.sudo + ')' : ''}`, () => { u.activeTerm = t.sid; openSrvTab(s, 'terminal'); }, { ico: 'term', sub: s.name || s.host })); }
+    for (const s of servers) { const u = st[s.id]; if (!u) continue;
+      for (const g of termGroups(u)) g.terms.forEach((t, i) => add('Terminal tabs', `${t.label || 'Tab ' + (i + 1)}${t.sudo ? ' (' + t.sudo + ')' : ''}`, () => { g.activeTerm = t.sid; focusPaneOf(g.k); openSrvTab(s, 'terminal'); }, { ico: 'term', sub: s.name || s.host })); }
     // containers (cached by the Containers view / live poll)
     for (const s of servers) { const u = st[s.id]; if (!u || !u.containers) continue;
       for (const c of u.containers) add('Containers', c.name, () => { u.ctSel = c.id; openSrvTab(s, 'containers'); }, { ico: 'box', sub: `${c.image} · ${c.state} · ${s.name || s.host}`, kw: c.image }); }
     // snippets
     if (!snipCache) snipCache = await uc.call('snippets:list').catch(() => []);
     for (const x of snipCache || []) { if (x.serverId && (!cs || x.serverId !== cs.id)) continue;
-      add('Scripts', x.name, () => { if (!cs || !cs.connected) return toast('Connect to a server first', true); const u = S(cs.id); const t = u.terms.find(t => t.sid === u.activeTerm);
-        if (!t) { openSrvTab(cs, 'terminal'); setTimeout(() => { const u2 = S(cs.id); const t2 = u2.terms.find(q => q.sid === u2.activeTerm); if (t2) uc.send('shell:write', cs.id, t2.sid, x.cmd.replace(/\r?\n/g, '\r') + '\r'); }, 1500); return; }
+      add('Scripts', x.name, () => { if (!cs || !cs.connected) return toast('Connect to a server first', true); const u = curTG(cs.id); const t = u.terms.find(t => t.sid === u.activeTerm);
+        if (!t) { openSrvTab(cs, 'terminal'); setTimeout(() => { const u2 = curTG(cs.id); const t2 = u2.terms.find(q => q.sid === u2.activeTerm); if (t2) uc.send('shell:write', cs.id, t2.sid, x.cmd.replace(/\r?\n/g, '\r') + '\r'); }, 1500); return; }
         uc.send('shell:write', cs.id, t.sid, x.cmd.replace(/\r?\n/g, '\r') + '\r'); openSrvTab(cs, 'terminal'); }, { ico: 'play', sub: x.cmd.slice(0, 80), kw: x.cmd }); }
     // settings
     add('Settings', 'Open settings', () => settingsDialog(), { ico: 'gear' });

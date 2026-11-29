@@ -24,7 +24,7 @@ Uiable Connect is the desktop and mobile companion to [Uiable](https://github.co
    - [Android](install-android.md)
 3. [Connections](connections.md) — add servers, keys, network find
 4. Day-to-day: [Terminal](terminal.md) · [Files](files-sftp.md) · [Port forwards](port-forwards.md) · [Docker shells](docker.md)
-5. Optional: [Install Uiable on a server](install-uiable.md) · [Health & alerts](health-alerts.md) · [Backup](backup-restore.md) · [Themes](themes.md)
+5. Optional: [Install Uiable on a server](install-uiable.md) · [Health & alerts](health-alerts.md) · [Backup](backup-restore.md) · [Themes](themes.md) · [Security & sign-in](security.md)
 6. [Troubleshooting](troubleshooting.md)
 
 ## For website ingest

@@ -1,6 +1,6 @@
 ---
 title: Port forwards
-description: Built-in Uiable dashboard tunnel and custom SSH local forwards.
+description: Built-in Uiable dashboard tunnel, custom local and remote SSH forwards, and how forwards behave in the background on phones.
 order: 32
 slug: port-forwards
 ---
@@ -31,7 +31,9 @@ Inside the Docker image, the container cannot open arbitrary host ports unless y
 
 ## Mobile limits
 
-On **iOS**, forwards pause while the app is in the background — keep Connect open while you use the local port.
+- **Android:** forwards keep running in the background. While any forward is active, Connect shows an ongoing "port forwards active" notification (a foreground service), and stops it when the last forward stops. Allow notifications so you can see it. Some phones' battery savers still stop background apps; exclude Uiable Connect from battery optimisation if forwards drop.
+- **iOS:** forwards pause while the app is in the background. When you come back to Connect, it re-opens the forwards that were running (and reconnects if the connection dropped).
+- **Remote forwards** (a server port that reaches a service on or near your phone) work in the Android app. They aren't available on iPhone or iPad yet.
 
 ## Related
 

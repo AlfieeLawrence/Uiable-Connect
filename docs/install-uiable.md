@@ -38,6 +38,8 @@ Escape, Cancel or a click outside the dialog cancels at either step, and nothing
 
 After you confirm, Connect runs a **detached job on the server** and streams the log live.
 
+- The release zip is checked against the release's `checksums.txt` (and GitHub's asset digest) **before** it is unpacked. A missing or mismatched checksum stops the install, and nothing on the server is changed.
+
 - Needs **root** (or sudo). Saved sudo password is used when required; otherwise you are prompted. The password goes to sudo on stdin and is **never logged**.  
 - If **Docker** is missing, Connect installs it first (get.docker.com on Debian/Ubuntu/Raspbian/Fedora/CentOS/RHEL; apk on Alpine; pacman on Arch), starts the service, and adds your user to the `docker` group. Other distros stop with a message. An **existing** Docker install is never rewritten.  
 - If Docker exists but **Compose** is missing, Connect stops and asks you to install the compose plugin — it will not mutate an existing Docker setup.  

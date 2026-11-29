@@ -41,6 +41,7 @@
 
   // ---------- sessions (JS-side state; the native side owns the sockets)
   const sessions = new Map(), tmp = new Map(), copies = new Map(); // tmp = quick-connect servers (memory only); copies = cancel tokens
+  const manualClose = new Set(); // ids disconnected on purpose: their 'closed' event must not auto-reconnect
   const S = id => { const s = sessions.get(id); if (!s) throw new Error('Not connected'); return s; };
   const auth = s => ({ host: s.host, port: Number(s.port) || 22, username: s.username, hostKey: s.hostKey || '',
     ...(s.auth === 'key' ? { privateKey: s.privateKey || '', passphrase: s.passphrase || '' }
@@ -85,8 +86,11 @@
 
   if (Ssh && Ssh.addListener) {
     Ssh.addListener('shellData', d => emit({ id: d.id, ev: 'shell-data', sid: d.sid, data: d.data }));
-    Ssh.addListener('shellExit', d => emit({ id: d.id, ev: 'shell-exit', sid: d.sid }));
-    Ssh.addListener('closed', d => { sessions.delete(d.id); emit({ id: d.id, ev: 'closed' }); });
+    Ssh.addListener('shellExit', d => setTimeout(() => emit({ id: d.id, ev: 'shell-exit', sid: d.sid, ...(!sessions.has(d.id) ? { lost: true } : {}) }), 150)); // lost: the whole connection dropped (tab kept for auto-reconnect)
+    Ssh.addListener('closed', d => { if (String(d.id).startsWith(JUMP)) return; // a jump host's own session: the target closes with it
+      sessions.delete(d.id); dropJump(d.id); keepAlive(); emit({ id: d.id, ev: 'closed', ...(manualClose.delete(d.id) ? { manual: true } : {}) }); });
+    // C10: keyboard-interactive prompts the saved password can't answer (OTP, Duo) -> the same dialog as desktop (extras.js kbdPrompt)
+    Ssh.addListener('kbdPrompt', d => emit({ id: String(d.id || '').replace(JUMP, ''), ev: 'kbd-prompt', reqId: d.reqId, name: d.name || '', instructions: d.instructions || '', prompts: d.prompts || [], timeoutMs: d.timeoutMs || 120000 }));
   }
 
   // stats: identical command + parser to lib/core.js
@@ -108,12 +112,49 @@
   async function startForward(id, f) {
     const s = S(id); // same id but different definition -> restart so nothing stays stale
     const ex = s.forwards.get(f.id);
-    if (ex) { if (+ex.remotePort === +f.remotePort && (ex.remoteHost || '127.0.0.1') === (f.remoteHost || '127.0.0.1') && +ex.localPort === +f.localPort) return fwdStatus(id, f.id);
-      s.forwards.delete(f.id); await Ssh.forwardStop({ id, fid: f.id }).catch(() => {}); }
+    if (ex) { if ((ex.dir || 'local') === (f.dir || 'local') && (ex.localHost || '') === (f.localHost || '') && +ex.remotePort === +f.remotePort && (ex.remoteHost || '127.0.0.1') === (f.remoteHost || '127.0.0.1') && +ex.localPort === +f.localPort) return fwdStatus(id, f.id);
+      s.forwards.delete(f.id); await (ex.dir === 'remote' ? Ssh.forwardStopR : Ssh.forwardStop)({ id, fid: f.id }).catch(() => {}); }
+    if (f.dir === 'remote') { // C10: server port -> a service reachable from this device
+      if (typeof Ssh.forwardStartR !== 'function') throw new Error(window.UC_MOBILE && window.UC_MOBILE.platform === 'ios' ? 'Remote forwards aren\'t available on iPhone or iPad yet' : 'Remote forwards need the latest Android app');
+      await Ssh.forwardStartR({ id, fid: f.id, bind: f.remoteHost || '127.0.0.1', remotePort: Number(f.remotePort), localHost: f.localHost || '127.0.0.1', localPort: Number(f.localPort) });
+      s.forwards.set(f.id, f); keepAlive(); return fwdStatus(id, f.id); }
     try { await Ssh.forwardStart({ id, fid: f.id, localPort: Number(f.localPort), remoteHost: f.remoteHost || '127.0.0.1', remotePort: Number(f.remotePort) }); }
     catch (e) { throw new Error(/in use|EADDRINUSE|bind/i.test(e.message) ? `Local port ${f.localPort} is already in use on this device` : e.message); }
-    s.forwards.set(f.id, f); return fwdStatus(id, f.id);
+    s.forwards.set(f.id, f); keepAlive(); return fwdStatus(id, f.id);
   }
+  // ---- C10 jump hosts: connect the jump server natively (id "jump:<id>"), open a local forward on it to the target's
+  // SSH port, then connect the target through 127.0.0.1:<that port>. The target's host key is still checked against
+  // its own saved fingerprint (the native TOFU check compares fingerprints, not host names).
+  const JUMP = 'jump:', jumps = new Map();
+  const dropJump = id => { const j = jumps.get(id); if (!j) return; jumps.delete(id); Ssh.disconnect({ id: j }).catch(() => {}); };
+  async function freePort() { for (let i = 0; i < 30; i++) { const p = 20000 + Math.floor(Math.random() * 40000); try { const r = await Ssh.portFree({ port: p }); if (r && r.free) return p; } catch {} } throw new Error('No free local port for the jump host'); }
+  async function connectVia(id, srv, nativeId = id) {
+    if (!srv.jumpId) return Ssh.connect({ id: nativeId, ...auth(srv) });
+    let j; try { j = full(srv.jumpId); } catch { throw new Error('The jump host for this connection was deleted. Edit the connection and pick another.'); }
+    if (j.jumpId) throw new Error(`Chained jump hosts aren't supported on phones yet (${j.name || j.host} uses a jump host itself)`);
+    if (j.connType && j.connType !== 'ssh') throw new Error('A jump host must be an SSH connection');
+    const jid = JUMP + nativeId; await Ssh.disconnect({ id: jid }).catch(() => {});
+    try { await Ssh.connect({ id: jid, ...auth(j) }); }
+    catch (e) { const m = (e && (e.message || e.errorMessage)) || String(e);
+      throw new Error(/HOSTKEY_/.test(m) ? `Connect to the jump host "${j.name || j.host}" on its own once to confirm its host key, then try again` : `Jump host ${j.name || j.host}: ${m}`); }
+    try { const lp = await freePort(); await Ssh.forwardStart({ id: jid, fid: 'jump', localPort: lp, remoteHost: srv.host, remotePort: Number(srv.port) || 22 });
+      await Ssh.connect({ id: nativeId, ...auth(srv), host: '127.0.0.1', port: lp }); jumps.set(nativeId, jid); }
+    catch (e) { await Ssh.disconnect({ id: jid }).catch(() => {}); throw e; }
+  }
+  // ---- C10 background forwards: Android keeps a foreground service while any forward runs (the plugin counts them);
+  // iOS suspends the app, so forwards are re-opened when it comes back to the foreground.
+  const keepAlive = () => { if (Ssh && typeof Ssh.keepAlive === 'function') Ssh.keepAlive({}).catch(() => {}); };
+  let resumeBusy = false;
+  async function onResume() {
+    if (resumeBusy || !native || !window.UC_MOBILE || window.UC_MOBILE.platform !== 'ios') return; resumeBusy = true;
+    try { for (const [id, s] of [...sessions]) {
+      try { await Ssh.exec({ id, cmd: 'true', timeout: 6000 }); } catch { continue; } // dead session: the 'closed' event + auto-reconnect handle it
+      for (const f of [...s.forwards.values()]) { s.forwards.delete(f.id); await (f.dir === 'remote' ? Ssh.forwardStopR : Ssh.forwardStop)({ id, fid: f.id }).catch(() => {});
+        startForward(id, f).catch(e => emit({ id, ev: 'toast', message: `Forward ${f.name || f.localPort} couldn't restart: ${e.message}` })); }
+    } } finally { resumeBusy = false; }
+  }
+  if (typeof document !== 'undefined' && document.addEventListener) document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') onResume(); });
+  if (P.App && P.App.addListener) P.App.addListener('resume', onResume);
   const CHUNK = 512 * 1024;
   const b64ToBytes = b => Uint8Array.from(atob(b), c => c.charCodeAt(0));
   const bytesToB64 = u => { let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
@@ -122,7 +163,7 @@
     'servers:list': async () => { await load(); return [...tmp.values(), ...data.servers].map(s => ({ ...pub(s), connected: sessions.has(s.id), fwdStatus: sessions.has(s.id) ? (s.forwards || []).map(f => fwdStatus(s.id, f.id)) : [] })); },
     'servers:save': async inp => { await load(); let s = data.servers.find(x => x.id === inp.id);
       if (!s) { s = { id: uuid(), forwards: [DEFAULT_FWD()] }; data.servers.push(s); }
-      for (const k of ['name', 'host', 'port', 'username', 'auth', 'keyName', 'color', 'hostKey', 'connType', 'serialPath', 'baudRate', 'jumpId', 'group', 'mac']) if (k in inp) s[k] = inp[k];
+      for (const k of ['name', 'host', 'port', 'username', 'auth', 'keyName', 'color', 'hostKey', 'connType', 'serialPath', 'baudRate', 'jumpId', 'group', 'mac', 'autoReconnect']) if (k in inp) s[k] = inp[k];
       s.port = Number(s.port) || (s.connType === 'telnet' ? 23 : 22);
       for (const k of SECRET) { if (inp[k] === null) delete s[k]; else if (typeof inp[k] === 'string' && inp[k] !== '') s[k] = inp[k]; }
       if (s.auth === 'password') { delete s.privateKey; delete s.passphrase; delete s.keyName; }
@@ -136,6 +177,8 @@
     'servers:clearhostkey': async id => { await load(); const t = tmp.get(id); if (t) { delete t.hostKey; return true; }
       const s = data.servers.find(x => x.id === id); if (s) { delete s.hostKey; await save(); } return true; },
     'servers:importSsh': () => [], // no ~/.ssh/config on a phone
+    // P3: the native exec has no stdin, so the API token can't be passed safely: the app falls back to the read-only list
+    'uiable:alerts': async (id, op) => { if (op === 'list') return { unsupported: true, events: [] }; throw new Error('Acknowledging Uiable alerts isn\'t available in the phone app yet'); },
     'snippets:list': async () => { await load(); return data.snippets || []; },
     'snippets:save': async l => { await load(); data.snippets = (l || []).map(x => ({ id: String(x.id), name: String(x.name || ''), cmd: String(x.cmd || ''), serverId: x.serverId || null, sudo: !!x.sudo })); await save(); },
     'backup:export': async () => { await load(); return { servers: data.servers.map(s => ({ ...s })), snippets: data.snippets || [] }; },
@@ -159,13 +202,15 @@
       const p = await LN.checkPermissions(); if (p.display !== 'granted' && (await LN.requestPermissions()).display !== 'granted') return false;
       await LN.schedule({ notifications: [{ id: Math.floor(Math.random() * 2e9), title: String(title || 'Uiable Connect'), body: String(body || '') }] }); return true; },
     'servers:test': async s => { await load(); const f = { ...s }; if (s.id) { const saved = full(s.id); for (const k of SECRET) if (!f[k]) f[k] = saved[k]; }
-      const r = await Ssh.test(auth(f)); return { ok: true, info: r.info }; },
+      if (f.jumpId) { const tid = 't' + Date.now().toString(36); try { await connectVia(tid, f, tid); const r = await Ssh.exec({ id: tid, cmd: 'uname -sr; hostname', timeout: 20000 }); return { ok: true, info: String(r.out || '').trim().replace('\n', ' · ') + ' (via jump host)' }; }
+        finally { await Ssh.disconnect({ id: tid }).catch(() => {}); dropJump(tid); } }
+      const r = await Ssh.test({ id: 'test', ...auth(f) }); return { ok: true, info: r.info }; },
     'key:pick': () => new Promise(res => { const i = document.createElement('input'); i.type = 'file';
       i.onchange = () => { const f = i.files[0]; if (!f) return res(null); const r = new FileReader(); r.onload = () => res({ name: f.name, text: r.result }); r.readAsText(f); }; i.click(); }),
     'conn:connect': async id => { await load(); if (sessions.has(id)) return true; const srv = full(id);
-      if (srv.jumpId) throw new Error('Jump hosts are not supported on phones/tablets yet');
+      if (srv.connType === 'serial') throw new Error(window.UC_MOBILE && window.UC_MOBILE.platform === 'ios' ? 'Serial connections aren\'t available on iPhone or iPad (iOS doesn\'t let apps open serial ports). Use the desktop app.' : 'Serial connections aren\'t available in the Android app yet. Use the desktop app.');
       if (srv.connType && srv.connType !== 'ssh') throw new Error(`${srv.connType} connections aren't supported on phones/tablets`);
-      await Ssh.connect({ id, ...auth(srv) }); sessions.set(id, { forwards: new Map(), prev: null });
+      await connectVia(id, srv); sessions.set(id, { forwards: new Map(), prev: null });
       await hlog(id, 'connected', `${srv.username || ''}@${srv.host}:${srv.port}`);
       for (const f of srv.forwards || []) if (f.auto) startForward(id, f).catch(e => emit({ id, ev: 'toast', message: e.message }));
       return true; },
@@ -174,10 +219,12 @@
       try { await Ssh.connect({ id: srv.id, ...auth(srv) }); sessions.set(srv.id, { forwards: new Map(), prev: null }); await hlog(srv.id, 'connected', `${srv.username}@${srv.host}`); return srv.id; }
       catch (e) { tmp.delete(srv.id); throw e; } },
     'servers:purgetemp': async id => { sessions.delete(id); tmp.delete(id); await Ssh.disconnect({ id }).catch(() => {}); return true; },
-    'conn:disconnect': async id => { sessions.delete(id); await hlog(id, 'disconnected'); await Ssh.disconnect({ id }).catch(() => {}); },
-    'fwd:start': (id, f) => { if (f.dir === 'remote') throw new Error('Remote forwards are not supported on phones/tablets yet');
-      hlog(id, 'forward-start', `${f.name || f.id} :${f.localPort} -> ${f.remoteHost}:${f.remotePort}`); return startForward(id, f); },
-    'fwd:stop': async (id, fid) => { const s = sessions.get(id); if (s) { s.forwards.delete(fid); hlog(id, 'forward-stop', fid); await Ssh.forwardStop({ id, fid }).catch(() => {}); } return { id: fid, active: false }; },
+    'conn:disconnect': async id => { manualClose.add(id); sessions.delete(id); await hlog(id, 'disconnected'); await Ssh.disconnect({ id }).catch(() => {}); dropJump(id); keepAlive(); },
+    'fwd:start': (id, f) => { hlog(id, 'forward-start', f.dir === 'remote' ? `${f.name || f.id} server ${f.remoteHost || '127.0.0.1'}:${f.remotePort} -> ${f.localHost || '127.0.0.1'}:${f.localPort}` : `${f.name || f.id} :${f.localPort} -> ${f.remoteHost}:${f.remotePort}`); return startForward(id, f); },
+    'fwd:stop': async (id, fid) => { const s = sessions.get(id); if (s) { const f = s.forwards.get(fid); s.forwards.delete(fid); hlog(id, 'forward-stop', fid);
+      await (f && f.dir === 'remote' ? Ssh.forwardStopR : Ssh.forwardStop)({ id, fid }).catch(() => {}); keepAlive(); } return { id: fid, active: false }; },
+    // C10: answer a keyboard-interactive prompt from the dialog (null = cancel)
+    'kbd:answer': async (reqId, answers) => { if (!Ssh || typeof Ssh.kbdAnswer !== 'function') return false; const r = await Ssh.kbdAnswer({ reqId: String(reqId), answers: Array.isArray(answers) ? answers.map(x => String(x ?? '')) : null }).catch(() => null); return !!(r && r.ok); },
     'fwd:check': port => Ssh.portFree({ port: Number(port) }),
     'stats': async id => { const s = S(id); const r = await exec(id, STATS_CMD, 10000); const x = parseStats(r.out, s.prev); s.prev = x.raw; delete x.raw; return x; },
     // Uiable is identified by /api/state on every listening port (+ the port in /opt/uiable/.env),
@@ -243,8 +290,12 @@ echo "envport=$EP"`, 15000).catch(() => ({ out: '' }));
       return { current, latest: String(j.tag_name || '').replace(/^v/i, '').split(/[+-]/)[0], url: j.html_url };
     },
     'uiable:latest': async () => { const r = await fetch('https://api.github.com/repos/AlfieeLawrence/uiable/releases/latest', { headers: { Accept: 'application/vnd.github+json' } });
-      if (!r.ok) return null; const j = await r.json(); const a = (j.assets || []).find(x => x.name === 'uiable.zip');
-      return { version: String(j.tag_name || '').replace(/^v/, ''), url: a ? a.browser_download_url : null, page: j.html_url }; },
+      if (!r.ok) return null; const j = await r.json(); const a = (j.assets || []).find(x => x.name === 'uiable.zip'), ck = (j.assets || []).find(x => x.name === 'checksums.txt');
+      // U4: SHA-256 from checksums.txt (when the WebView may fetch it) and GitHub's asset digest must agree; no digest -> no install
+      const api = (/^sha256:([a-f0-9]{64})$/i.exec(String(a && a.digest || '')) || [])[1] || null; let file = null;
+      if (ck) { try { const c = await fetch(ck.browser_download_url); if (c.ok) { const m = (await c.text()).split(/\r?\n/).map(l => /^([a-f0-9]{64})\s+\*?(.+?)\s*$/i.exec(l.trim())).find(m => m && m[2] === 'uiable.zip'); file = m ? m[1].toLowerCase() : null; } } catch {} }
+      const err = file && api && file !== api.toLowerCase() ? "checksums.txt and GitHub disagree about uiable.zip's SHA-256" : (a && !file && !api ? "The release has no checksum for uiable.zip, so it can't be verified" : null);
+      return { version: String(j.tag_name || '').replace(/^v/, ''), url: a ? a.browser_download_url : null, page: j.html_url, sha256: err ? null : (file || (api && api.toLowerCase())), checksumError: err }; },
     'app:focusWin': async () => true,
     'app:version': async () => {
       try {
@@ -261,18 +312,15 @@ echo "envport=$EP"`, 15000).catch(() => ({ out: '' }));
     'net:scan': async () => { throw new Error('Network scan needs the desktop or Docker app'); },
     'net:wol': async () => { throw new Error('Wake-on-LAN needs the desktop or Docker app'); },
     'net:ping': async () => null,
-    'docker:ps': async id => {
+    'docker:ps': async (id, o) => { // o.all: include stopped (docker ps -a) with state/status; o.sudo: try sudo first
       const parse = (out) => String(out || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(l => {
-        const i = l.indexOf('|');
-        return i < 0 ? { name: l, image: '' } : { name: l.slice(0, i).trim(), image: l.slice(i + 1).trim() };
+        const [name, image = '', state = '', ...st] = l.split('|'); const status = st.join('|').trim();
+        return { name: name.trim(), image: image.trim(), state: state.trim().toLowerCase() || (/^up/i.test(status) ? 'running' : status ? 'exited' : 'running'), status };
       }).filter(x => x.name);
+      const all = !!(o && o.all), a = all ? 'ps -a' : 'ps', fmt = all ? "'{{.Names}}|{{.Image}}|{{.State}}|{{.Status}}'" : "'{{.Names}}|{{.Image}}'";
       let lastErr = '';
-      for (const cmd of [
-        "docker ps --format '{{.Names}}|{{.Image}}'",
-        "docker ps --format '{{.Names}}'",
-        "bash -lc \"docker ps --format '{{.Names}}|{{.Image}}'\"",
-        "sudo -n docker ps --format '{{.Names}}|{{.Image}}'",
-      ]) {
+      const plain = [`docker ${a} --format ${fmt}`, `docker ${a} --format '{{.Names}}'`, `bash -lc "docker ${a} --format ${fmt}"`], sudoN = [`sudo -n docker ${a} --format ${fmt}`];
+      for (const cmd of (o && o.sudo) ? [...sudoN, ...plain] : [...plain, ...sudoN]) {
         try {
           const r = await exec(id, cmd, 15000);
           if (r.code === 0) return parse(r.out);
@@ -280,7 +328,7 @@ echo "envport=$EP"`, 15000).catch(() => ({ out: '' }));
         } catch (e) { lastErr = e.message || String(e); }
       }
       try {
-        const r = await H['sudo:exec'](id, "docker ps --format '{{.Names}}|{{.Image}}'");
+        const r = await H['sudo:exec'](id, `docker ${a} --format ${fmt}`);
         if (r && r.code === 0) return parse(r.out);
         if (r && !r.code && r.out) return parse(r.out);
         lastErr = ((r && (r.err || r.out)) || lastErr || '').toString().trim();
@@ -292,6 +340,8 @@ echo "envport=$EP"`, 15000).catch(() => ({ out: '' }));
     },
     // sudo: the password file is opened by the shell then deleted; sudo reads it from the still-open fd.
     // With a saved password this never touches the JS side.
+    // 1.4.13: passwordless sudo check (desktop: main.js, Docker: server.js). Exit code only — sudo -n never prompts.
+    'sudo:nopass': async id => { S(id); try { const r = await exec(id, 'sudo -n true', 15000); return !!r && r.code === 0; } catch { return false; } },
     'sudo:exec': async (id, cmd, pw) => { await load(); const srv = (id === '_sudot' ? null : full(id)) || {}; const usePw = pw || srv.sudoPassword || srv.password;
       if (!usePw) return exec(id, `sudo -n sh -c ${sh(cmd)}`, 180000);
       const home = (await Ssh.sftpRealpath({ id, path: '.' }).catch(() => ({ path: '~' }))).path;
@@ -303,7 +353,7 @@ echo "envport=$EP"`, 15000).catch(() => ({ out: '' }));
         return r; }
       finally { exec(id, `rm -f ${sh(pf)}`, 10000).catch(() => {}); } },
     // server -> server copy, relayed through the app in 512 KB chunks (never on disk); cx cancels
-    'fs:cancel': async cx => { const c = copies.get(cx); if (c) c.dead = true; return true; },
+    'fs:cancel': async (cx, keep) => { const c = copies.get(cx); if (c) { c.dead = true; c.keep = !!keep; } return true; },
     'fs:downloadTo': async () => { throw new Error('Use Download instead'); },
     'lfs:home': async () => { throw new Error('Not available on phones/tablets'); },
     'lfs:list': async () => { throw new Error('Not available on phones/tablets'); },
@@ -370,12 +420,23 @@ echo "envport=$EP"`, 15000).catch(() => ({ out: '' }));
     'fs:upload': async (id, files, dir, sudo) => { if (sudo) { const d = await stageDir(id, 'up'); // stage in ~ then place as root
         try { await H['fs:upload'](id, files, d); for (const f of files) await sudoPlace(id, d + '/' + f.name, dir, f.name); }
         finally { exec(id, `rm -rf -- ${sh(d)}`, 30000).catch(() => {}); } hlog(id, 'upload-sudo', `${files.length} item(s) -> ${dir}`); return true; }
+      // C8: chunks go to <dest>.ucpart (renamed when done); cancel via fs:cancel(cx, keep); a kept partial whose tail matches resumes
       for (const f of files) {
-      const dest = (dir.endsWith('/') ? dir : dir + '/') + f.name; let off = 0;
-      if (!f.size) await plain(Ssh.sftpWrite({ id, path: dest, data: '', append: false }));
-      while (off < f.size) { const u = new Uint8Array(await f.slice(off, off + CHUNK).arrayBuffer());
-        await plain(Ssh.sftpWrite({ id, path: dest, data: bytesToB64(u), append: off > 0 })); off += u.length;
-        emit({ id, ev: 'progress', name: f.name, t: off, tot: f.size }); } } return true; },
+      const dest = (dir.endsWith('/') ? dir : dir + '/') + f.name, part = dest + '.ucpart', cx = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+      let off = 0; const ab = { dead: false, keep: false }; copies.set(cx, ab);
+      try {
+        const ps = await Ssh.sftpStat({ id, path: part }).catch(() => null);
+        if (ps && ps.size && ps.size < f.size) { const n = Math.min(65536, ps.size); const r = await Ssh.sftpRead({ id, path: part, offset: ps.size - n, length: n }).catch(() => null);
+          if (r && r.data === bytesToB64(new Uint8Array(await f.slice(ps.size - n, ps.size).arrayBuffer()))) off = ps.size; }
+        const from = off; if (!off) await plain(Ssh.sftpWrite({ id, path: part, data: '', append: false }));
+        while (off < f.size) { if (ab.dead) throw Object.assign(new Error('Cancelled'), { code: 'CANCELLED' });
+          const u = new Uint8Array(await f.slice(off, off + CHUNK).arrayBuffer());
+          await plain(Ssh.sftpWrite({ id, path: part, data: bytesToB64(u), append: true })); off += u.length;
+          emit({ id, ev: 'progress', name: f.name, t: off, tot: f.size, from, cx, rz: 1 }); }
+        await exec(id, `mv -f -- ${sh(part)} ${sh(dest)}`, 30000).then(r => { if (r.code) return plain(Ssh.sftpRename({ id, from: part, to: dest })); });
+      } catch (e) { if (e.code !== 'CANCELLED') throw e; if (!ab.keep) await exec(id, `rm -f -- ${sh(part)}`, 15000).catch(() => {});
+        throw new Error(ab.keep ? 'Cancelled — the partial file was kept; upload it again to resume' : 'Cancelled'); }
+      finally { copies.delete(cx); } } return true; },
     // Mobile download: saved to the app cache then handed to the share sheet ("Save to Files", Drive, AirDrop...)
     'fs:download': async (id, remotes, sudo) => { const out = [];
       for (let p of remotes) { let name = p.split('/').pop() || 'download', tmp = null, staged = null;
@@ -384,9 +445,18 @@ echo "envport=$EP"`, 15000).catch(() => ({ out: '' }));
         const st = await plain(Ssh.sftpStat({ id, path: p }));
         if (st.dir) { tmp = `/tmp/uc-${Date.now()}.tar.gz`; const r = await exec(id, `tar -C ${sh(p.replace(/\/[^/]+\/?$/, '') || '/')} -czf ${tmp} -- ${sh(name)}`, 600000);
           if (r.code) throw new Error(r.err || 'tar failed'); name += '.tar.gz'; p = tmp; st.size = (await Ssh.sftpStat({ id, path: tmp })).size; }
-        const FS = P.Filesystem; let off = 0; await FS.writeFile({ path: name, data: '', directory: 'CACHE' });
-        do { const r = await Ssh.sftpRead({ id, path: p, offset: off, length: CHUNK }); if (r.data) await FS.appendFile({ path: name, data: r.data, directory: 'CACHE' });
-          off += r.bytes; emit({ id, ev: 'progress', name, t: off, tot: st.size }); if (!r.bytes) break; } while (off < st.size);
+        // C8: cancellable; a kept "<name>.ucpart" in the cache resumes from its size (no tail check on mobile: reading the cache back is costly)
+        const FS = P.Filesystem, partName = name + '.ucpart', cx = 'm' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), ab = { dead: false, keep: false }; copies.set(cx, ab);
+        let off = 0; const ps = tmp ? null : await FS.stat({ path: partName, directory: 'CACHE' }).catch(() => null);
+        if (ps && ps.size && ps.size < st.size) off = ps.size; else await FS.writeFile({ path: partName, data: '', directory: 'CACHE' });
+        const from = off;
+        try { do { if (ab.dead) throw Object.assign(new Error('Cancelled'), { code: 'CANCELLED' });
+            const r = await Ssh.sftpRead({ id, path: p, offset: off, length: CHUNK }); if (r.data) await FS.appendFile({ path: partName, data: r.data, directory: 'CACHE' });
+            off += r.bytes; emit({ id, ev: 'progress', name, t: off, tot: st.size, from, cx, rz: tmp ? 0 : 1 }); if (!r.bytes) break; } while (off < st.size); }
+        catch (e) { if (e.code !== 'CANCELLED') throw e; if (!ab.keep || tmp) await FS.deleteFile({ path: partName, directory: 'CACHE' }).catch(() => {});
+          throw new Error(ab.keep && !tmp ? 'Cancelled — the partial download was kept; download it again to resume' : 'Cancelled'); }
+        finally { copies.delete(cx); }
+        await FS.deleteFile({ path: name, directory: 'CACHE' }).catch(() => {}); await FS.rename({ from: partName, to: name, directory: 'CACHE' });
         if (tmp) exec(id, `rm -f ${tmp}`).catch(() => {});
         out.push((await FS.getUri({ path: name, directory: 'CACHE' })).uri);
         } finally { if (staged) staged.cleanup(); } }

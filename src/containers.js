@@ -8,8 +8,9 @@ const CT = (() => {
   const okRef = r => /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(String(r || ''));
   const PERM = /permission denied|dial unix|cannot connect to the docker daemon|not in the.*docker.*group|connect: /i;
   const NODOCKER = /docker: (command )?not found|command not found|no such file or directory.*docker/i;
-  async function run(s, args, { timeout = 25000 } = {}) {
-    const u = S(s.id); const tries = u.dkMode ? [u.dkMode] : ['plain', 'sudoN', 'sudoPw'];
+  async function run(s, args, { timeout = 25000, sudo = false } = {}) {
+    const u = S(s.id); const tries = sudo ? ['sudoN', 'sudoPw'] : u.dkMode ? [u.dkMode] : ['plain', 'sudoN', 'sudoPw'];
+    const keep = !sudo; // Use sudo is a one-off preference: it never changes the remembered mode
     let last = null;
     for (const m of tries) {
       if (m === 'sudoPw' && !(s.has_sudoPassword || s.has_password)) continue;
@@ -18,21 +19,33 @@ const CT = (() => {
       catch (e) { last = e; continue; }
       const err = String((r.err || '') + (r.code ? '\n' + (r.out || '') : ''));
       if (r.code === 127 || (r.code && NODOCKER.test(err))) { const e = new Error('Docker isn\'t installed on this server (or not on the PATH for SSH sessions)'); e.code = 'NODOCKER'; throw e; }
-      if (r.code && (PERM.test(err) || /sudo:|password is required/i.test(err)) && !u.dkMode) { last = new Error(err.trim().split('\n').pop()); last.code = 'NOACCESS'; continue; }
-      u.dkMode = m;
+      if (r.code && (PERM.test(err) || /sudo:|sudo-rs:|password is required/i.test(err)) && (!u.dkMode || !keep)) { last = new Error(err.trim().split('\n').pop()); last.code = 'NOACCESS'; continue; }
+      if (keep) u.dkMode = m;
       if (r.code) { const e = new Error((err.trim().split('\n').filter(Boolean).pop()) || 'docker ' + args.split(' ')[0] + ' failed'); e.code = 'FAIL'; throw e; }
       return r.out || '';
     }
     if (last && last.code === 'NOACCESS') last.message = 'This user can\'t talk to Docker. Add it to the docker group, or save a sudo password on the connection.';
     throw last || new Error('docker failed');
   }
+  // running -> paused/restarting -> stopped (created, exited, dead, removing)
+  const RANK = { running: 0, restarting: 1, paused: 1 };
+  const rank = st => RANK[st] ?? 2;
+  const isStopped = st => rank(st) === 2;
+  const counts = cs => { const n = { running: 0, paused: 0, stopped: 0 }; for (const c of cs) { if (c.state === 'running') n.running++; else if (c.state === 'paused') n.paused++; else if (c.state !== 'restarting') n.stopped++; } return n; };
+  const countText = cs => { const n = counts(cs); return [`${n.running} running`, n.paused ? `${n.paused} paused` : '', `${n.stopped} stopped`, `${cs.length} total`].filter(Boolean).join(' · '); };
+  // Which actions a state allows (the Containers tab and the Terminal Docker picker share this).
+  const actionsFor = st => ({ start: isStopped(st), stop: st === 'running' || st === 'paused' || st === 'restarting', restart: st !== 'removing', pause: st === 'running', resume: st === 'paused', shell: st === 'running' });
+  // Terminal Docker picker: row click still opens a shell; these sit beside the row and stay in the list.
+  const pickerActions = st => st === 'paused' ? [['unpause', 'Resume'], ['stop', 'Stop']]
+    : (st === 'running' || st === 'restarting') ? [['stop', 'Stop'], ['restart', 'Restart']]
+    : [['start', 'Start'], ['restart', 'Restart']];
   const jsonLines = out => String(out).split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
   const pctN = v => { const n = parseFloat(String(v || '').replace('%', '')); return isNaN(n) ? null : n; };
-  async function list(s) {
-    const rows = jsonLines(await run(s, "ps -a --no-trunc --format '{{json .}}'"));
+  async function list(s, opt = {}) {
+    const rows = jsonLines(await run(s, "ps -a --no-trunc --format '{{json .}}'", opt));
     const u = S(s.id);
     u.containers = rows.map(r => ({ id: String(r.ID || '').slice(0, 64), short: String(r.ID || '').slice(0, 12), name: String(r.Names || '').split(',')[0], image: r.Image || '', state: (r.State || '').toLowerCase() || (/^up/i.test(r.Status) ? 'running' : 'exited'), status: r.Status || '', ports: r.Ports || '', labels: r.Labels || '', created: r.CreatedAt || r.RunningFor || '' })).filter(c => okRef(c.id) && okRef(c.name))
-      .sort((a, b) => (a.state !== 'running') - (b.state !== 'running') || a.name.localeCompare(b.name));
+      .sort((a, b) => rank(a.state) - rank(b.state) || a.name.localeCompare(b.name));
     u.ctAt = Date.now();
     return u.containers;
   }
@@ -48,10 +61,13 @@ const CT = (() => {
   const statFor = (u, id) => { const k = u.ctStats && Object.keys(u.ctStats).find(x => x.startsWith(id) || id.startsWith(x)); return k ? u.ctStats[k] : null; };
   const label = (labels, key) => { const m = String(labels || '').split(',').map(x => x.split('=')).find(([k]) => k === key); return m ? m.slice(1).join('=') : ''; };
 
-  function view(s, u, v) {
+  function view(s, u, v, sec, p) {
+    const tk = 'ctTimer' + (p && p.k ? ':' + p.k : ''); // one poll per pane: a second pane on this server must not stop the first
     if (!s.connected) { v.innerHTML = notConn(s); return; }
     u.ctShowAll ??= true; u.ctQ ||= '';
-    v.innerHTML = `<div class="ct-wrap"><div class="ct-bar"><div class="ct-search">${UX.icon('search')}<input id="ctQ" type="search" placeholder="Filter containers" aria-label="Filter containers" value="${esc(u.ctQ)}"></div>
+    u.ctMode ||= 'containers';
+    if (u.ctMode !== 'containers' && window.DKX) { clearTimeout(u[tk]); return DKX.view(s, u, v, () => view(s, u, v, sec, p)); } // P1: Images / Stacks
+    v.innerHTML = `<div class="ct-wrap"><div class="ct-bar">${window.DKX ? DKX.modeBar(u) : ''}<div class="ct-search">${UX.icon('search')}<input id="ctQ" type="search" placeholder="Filter containers" aria-label="Filter containers" value="${esc(u.ctQ)}"></div>
       <label class="row small ct-all"><input type="checkbox" id="ctAll" ${u.ctShowAll ? 'checked' : ''}> Show stopped</label><span class="spacer"></span><span class="muted small" id="ctCount" aria-live="polite"></span>
       <button type="button" class="sm" id="ctRef" title="Refresh">⟳ Refresh</button><button type="button" class="sm danger" id="ctPrune" title="Remove all stopped containers">Prune…</button></div>
       <div class="ct-cols ${u.ctSel ? 'has-sel' : ''}" id="ctCols"><div class="ct-list" id="ctList" role="listbox" aria-label="Containers"><div class="ct-skel">${Array.from({ length: 5 }, () => '<div class="ct-row skel-row"><i class="skel w30"></i><i class="skel w50"></i></div>').join('')}</div></div>
@@ -61,18 +77,22 @@ const CT = (() => {
     const pending = new Map(); // id -> 'stopping' (undo window)
     const drawList = () => {
       const all = u.containers || []; const q = (u.ctQ || '').toLowerCase();
-      const rows = all.filter(c => (u.ctShowAll || c.state === 'running') && (!q || (c.name + ' ' + c.image + ' ' + c.short).toLowerCase().includes(q)));
-      $('#ctCount', v).textContent = `${all.filter(c => c.state === 'running').length} running · ${all.length} total`;
+      const rows = all.filter(c => (u.ctShowAll || !isStopped(c.state)) && (!q || (c.name + ' ' + c.image + ' ' + c.short).toLowerCase().includes(q)));
+      $('#ctCount', v).textContent = countText(all);
       if (!all.length) { L.innerHTML = ''; L.append(UX.empty({ ico: 'box', title: 'No containers here yet', text: 'Docker is running but this server has no containers. Start one from the terminal, or deploy a stack with Uiable.', actions: [
         { label: 'Open terminal', primary: true, ico: 'term', run: () => openSrvTab(s, 'terminal') }, { label: 'Refresh', run: () => load(true) }] })); D.innerHTML = ''; cols.classList.remove('has-sel'); return; }
       if (!rows.length) { L.innerHTML = ''; L.append(UX.empty({ compact: true, ico: 'search', title: 'Nothing matches', text: q ? `No container matches “${esc(q)}”.` : 'All containers are stopped.', actions: [q ? { label: 'Clear filter', run: () => { u.ctQ = ''; $('#ctQ', v).value = ''; drawList(); } } : { label: 'Show stopped', primary: true, run: () => { u.ctShowAll = true; $('#ctAll', v).checked = true; drawList(); } }] })); return; }
-      L.innerHTML = rows.map(c => { const x = statFor(u, c.id), hh = histFor(u, c.id), st0 = pending.get(c.id) || c.state;
+      const sec = c => isStopped(c.state) ? 'stopped' : c.state === 'running' ? 'running' : 'paused';
+      const secN = k => rows.filter(c => sec(c) === k).length, SEC = { running: 'Running', paused: 'Paused / restarting', stopped: 'Stopped' };
+      let lastSec = null;
+      L.innerHTML = rows.map(c => { const k = sec(c), head = k !== lastSec ? `<div class="ct-sec" role="presentation">${SEC[k]} <span class="muted">${secN(k)}</span></div>` : ''; lastSec = k; return head + row(c); }).join('');
+      function row(c) { const x = statFor(u, c.id), hh = histFor(u, c.id), st0 = pending.get(c.id) || c.state;
         return `<div class="ct-row ${u.ctSel === c.id ? 'sel' : ''}" role="option" tabindex="0" aria-selected="${u.ctSel === c.id}" data-id="${esc(c.id)}"><span class="ct-dot st-${esc(st0)}" title="${esc(st0)}" aria-hidden="true"></span>
           <span class="ct-main"><b class="ellipsis">${esc(c.name)}</b><span class="muted small ellipsis">${esc(c.image)}</span><span class="small ct-status st-${esc(st0)}">${pending.has(c.id) ? 'Stopping…' : esc(c.status)}</span></span>
-          ${c.state === 'running' ? `<span class="ct-sp"><span class="sl"><b>CPU</b>${UX.mini(hh.map(p => p.cpu), 'cpu')}<em>${x && x.cpu != null ? x.cpu.toFixed(1) + '%' : '–'}</em></span><span class="sl"><b>MEM</b>${UX.mini(hh.map(p => p.mem), 'mem')}<em>${x && x.mem != null ? x.mem.toFixed(1) + '%' : '–'}</em></span></span>` : '<span class="ct-sp muted small">stopped</span>'}</div>`; }).join('');
+          ${c.state === 'running' ? `<span class="ct-sp"><span class="sl"><b>CPU</b>${UX.mini(hh.map(p => p.cpu), 'cpu')}<em>${x && x.cpu != null ? x.cpu.toFixed(1) + '%' : '–'}</em></span><span class="sl"><b>MEM</b>${UX.mini(hh.map(p => p.mem), 'mem')}<em>${x && x.mem != null ? x.mem.toFixed(1) + '%' : '–'}</em></span></span>` : `<span class="ct-sp muted small">${esc(c.state || 'stopped')}</span>`}</div>`; }
       L.querySelectorAll('.ct-row').forEach(r => { r.onclick = () => select(r.dataset.id); r.onkeydown = e => {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); select(r.dataset.id); }
-        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); const n = e.key === 'ArrowDown' ? r.nextElementSibling : r.previousElementSibling; n && n.focus(); } }; });
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); let n = r; do { n = e.key === 'ArrowDown' ? n.nextElementSibling : n.previousElementSibling; } while (n && !n.classList.contains('ct-row')); n && n.focus(); } }; });
     };
     const load = async (manual) => {
       try { await list(s); } catch (e) {
@@ -90,8 +110,8 @@ const CT = (() => {
       if ((u.containers || []).some(c => c.state === 'running')) { try { await stats(s); } catch {} }
       if (!here()) return; if (Date.now() - (u.ctAt || 0) > 15000) await load().catch(() => {}); else drawList();
       if (u.ctSel && u.ctTab === 'stats') drawStats();
-      u.ctTimer = setTimeout(tick, document.hidden ? 20000 : 5000); };
-    clearTimeout(u.ctTimer);
+      u[tk] = setTimeout(tick, document.hidden ? 20000 : 5000); };
+    clearTimeout(u[tk]);
 
     // ---------- detail pane
     const cur = () => (u.containers || []).find(c => c.id === u.ctSel);
@@ -101,12 +121,13 @@ const CT = (() => {
       const c = cur(); if (!c) { D.innerHTML = ''; return; }
       const compose = label(c.labels, 'com.docker.compose.project');
       u.ctTab ||= 'logs';
-      const stopping = pending.has(c.id);
-      D.innerHTML = `<header class="ct-dh"><button type="button" class="sm ct-back" id="ctBack" aria-label="Back to the container list">← Back</button><span class="ct-dot st-${esc(c.state)}" aria-hidden="true"></span><div class="grow" style="min-width:0"><h3 class="ellipsis">${esc(c.name)}</h3><div class="muted small ellipsis">${esc(c.image)} · ${esc(c.short)}${compose ? ' · compose: ' + esc(compose) : ''}</div></div></header>
-        <div class="ct-acts">${c.state === 'running' && !stopping ? `<button type="button" class="sm" id="ctStop">■ Stop</button>` : `<button type="button" class="sm primary" id="ctStart" ${stopping ? 'disabled' : ''}>▶ Start</button>`}
-          <button type="button" class="sm" id="ctRestart" ${c.state !== 'running' || stopping ? 'disabled' : ''}>⟳ Restart</button>
-          <button type="button" class="sm" id="ctRedeploy" ${compose ? '' : 'disabled'} title="${compose ? 'Pull the image and recreate this service with docker compose' : 'Redeploy needs a docker compose service (this container was started without compose)'}">⇪ Redeploy</button>
-          <button type="button" class="sm" id="ctShell" ${c.state !== 'running' ? 'disabled' : ''}>${UX.icon('term')}Shell</button></div>
+      const stopping = pending.has(c.id), ca = actionsFor(c.state);
+      D.innerHTML = `<header class="ct-dh"><button type="button" class="sm ct-back" id="ctBack" aria-label="Back to the container list">← Back</button><span class="ct-dot st-${esc(c.state)}" aria-hidden="true"></span><div class="grow" style="min-width:0"><h3 class="ellipsis">${esc(c.name)}</h3><div class="muted small ellipsis">${esc(c.image)} · ${esc(c.short)}${compose ? ' · compose: ' + esc(compose) : ''}</div><div class="small ct-status st-${esc(c.state)}" id="ctStatus">${esc(c.status || c.state)}</div></div></header>
+        <div class="ct-acts">${ca.stop && !stopping ? `<button type="button" class="sm" id="ctStop">■ Stop</button>` : ''}${ca.start || stopping ? `<button type="button" class="sm primary" id="ctStart" ${stopping ? 'disabled' : ''}>▶ Start</button>` : ''}
+          ${ca.resume ? `<button type="button" class="sm primary" id="ctResume">▶ Resume</button>` : ''}${ca.pause && !stopping ? `<button type="button" class="sm" id="ctPause">❚❚ Pause</button>` : ''}
+          <button type="button" class="sm" id="ctRestart" ${!ca.restart || stopping ? 'disabled' : ''} title="${isStopped(c.state) ? 'Starts the stopped container' : 'Stops and starts the container'}">⟳ Restart</button>
+          <button type="button" class="sm" id="ctRedeploy" ${compose || window.DKX ? '' : 'disabled'} title="${compose ? 'Pull the image and recreate this service with docker compose' : 'Pull the image and recreate this container with the same settings'}">⇪ ${compose ? 'Redeploy' : 'Recreate'}</button>
+          <button type="button" class="sm" id="ctShell" ${!ca.shell ? 'disabled' : ''} title="${ca.shell ? 'Open a shell in this container' : 'Start the container to open a shell'}">${UX.icon('term')}Shell</button></div>
         <div class="seg ct-tabs" role="tablist" aria-label="Container details">${[['logs', 'Logs'], ['stats', 'Stats'], ['env', 'Env'], ['ports', 'Ports'], ['mounts', 'Mounts']].map(([k, l]) => `<button type="button" role="tab" id="ctt-${k}" aria-selected="${u.ctTab === k}" aria-controls="ctPanel" class="${u.ctTab === k ? 'active' : ''}" data-ct="${k}">${l}</button>`).join('')}</div>
         <div id="ctPanel" class="ct-panel" role="tabpanel" aria-labelledby="ctt-${u.ctTab}"></div>`;
       $('#ctBack', D).onclick = () => { u.ctSel = null; clearTimeout(logTimer); cols.classList.remove('has-sel'); drawList(); L.querySelector('.ct-row')?.focus(); };
@@ -119,9 +140,12 @@ const CT = (() => {
         commit: async () => { try { await run(s, 'stop ' + rid, { timeout: 60000 }); } finally { pending.delete(c.id); u.ctAt = 0; if (here()) { await load(); detail(); } } },
         revert: () => { pending.delete(c.id); if (here()) { drawList(); detail(); } toast(`${c.name} keeps running`); } });
       const stb = $('#ctStart', D); if (stb) stb.onclick = () => { stb.disabled = true; stb.textContent = 'Starting…'; act('start', `Started ${c.name}`); };
+      const pb = $('#ctPause', D); if (pb) pb.onclick = () => { pb.disabled = true; pb.textContent = 'Pausing…'; act('pause', `Paused ${c.name}`); };
+      const rb = $('#ctResume', D); if (rb) rb.onclick = () => { rb.disabled = true; rb.textContent = 'Resuming…'; act('unpause', `Resumed ${c.name}`); };
       $('#ctRestart', D).onclick = e => { e.target.disabled = true; e.target.textContent = 'Restarting…'; act('restart', `Restarted ${c.name}`); };
-      $('#ctShell', D).onclick = () => { u.pendingNewT = { cmd: `docker exec -it ${c.name} bash 2>/dev/null || docker exec -it ${c.name} sh`, label: '◫ ' + c.name }; openSrvTab(s, 'terminal'); };
+      $('#ctShell', D).onclick = () => { curTG(s.id).pendingNewT = { cmd: `docker exec -it ${c.name} bash 2>/dev/null || docker exec -it ${c.name} sh`, label: '◫ ' + c.name }; openSrvTab(s, 'terminal'); };
       $('#ctRedeploy', D).onclick = async () => {
+        if (!compose && window.DKX) return DKX.recreate(s, c, async () => { u.ctAt = 0; info = null; if (here()) { await load(); detail(); } });
         if (!await UX.confirm({ title: `Redeploy ${c.name}?`, body: `<p>Pulls the latest image for the <b>${esc(label(c.labels, 'com.docker.compose.service'))}</b> service and recreates the container with <span class="mono">docker compose up -d --force-recreate</span>. It is briefly unavailable while it restarts. Volumes and data are kept.</p>`, ok: 'Redeploy' })) return;
         const wd = label(c.labels, 'com.docker.compose.project.working_dir'), files = label(c.labels, 'com.docker.compose.project.config_files'), svc = label(c.labels, 'com.docker.compose.service');
         const fl = files ? files.split(',').filter(Boolean).map(f => '-f ' + shq(f)).join(' ') : '';
@@ -220,10 +244,11 @@ const CT = (() => {
       const ms = (info && info.Mounts) || [];
       if (!ms.length) { P.innerHTML = ''; P.append(UX.empty({ compact: true, ico: 'files', title: 'No mounts', text: 'This container has no volumes or bind mounts.' })); return; }
       P.innerHTML = `<table class="list"><thead><tr><th scope="col">Type</th><th scope="col">Source</th><th scope="col">Destination</th><th scope="col">Mode</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead><tbody>${ms.map((m, i) => `<tr><td><span class="pill">${esc(m.Type)}</span></td><td class="mono small" style="overflow-wrap:anywhere">${esc(m.Name || m.Source)}</td><td class="mono small" style="overflow-wrap:anywhere">${esc(m.Destination)}</td><td class="small">${m.RW ? 'read-write' : 'read-only'}</td><td class="right">${m.Source ? `<button type="button" class="sm" data-of="${i}">Open in Files</button>` : ''}</td></tr>`).join('')}</tbody></table>`;
-      P.querySelectorAll('[data-of]').forEach(b => b.onclick = () => { const m = ms[+b.dataset.of]; u.f1 ||= {}; u.f1.cwd = m.Source; openSrvTab(s, 'files'); });
+      P.querySelectorAll('[data-of]').forEach(b => b.onclick = () => { const m = ms[+b.dataset.of]; curFS(s.id).f1.cwd = m.Source; openSrvTab(s, 'files'); });
     };
 
     $('#ctQ', v).oninput = e => { u.ctQ = e.target.value; drawList(); };
+    v.querySelectorAll('[data-dkm]').forEach(b => b.onclick = () => { if (b.dataset.dkm === u.ctMode) return; u.ctMode = b.dataset.dkm; alive = false; clearTimeout(u[tk]); view(s, u, v, sec, p); });
     $('#ctAll', v).onchange = e => { u.ctShowAll = e.target.checked; drawList(); };
     $('#ctRef', v).onclick = async e => { e.target.disabled = true; await load(true); e.target.disabled = false; };
     $('#ctPrune', v).onclick = async () => {
@@ -237,5 +262,5 @@ const CT = (() => {
     };
     (async () => { if (u.containers) drawList(); const ok = await load(); if (ok) { if (u.ctSel) detail(); tick(); } })();
   }
-  return { view, run, list, stats };
+  return { view, run, list, stats, actionsFor, pickerActions, isStopped, rank, countText };
 })();

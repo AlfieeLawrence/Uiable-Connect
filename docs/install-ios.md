@@ -50,7 +50,10 @@ bash mobile/build-ios.sh --unsigned-ipa
 
 ## Limitations to know
 
-- **Forwards pause** while the app is backgrounded — keep Connect open while using a forwarded port  
+- **Forwards pause** while the app is backgrounded. They're re-opened automatically when you return to Connect  
+- **Remote forwards** and **serial** aren't available on iOS  
+- Servers that ask for a **one-time code** (keyboard-interactive) can't be used yet: the iOS SSH library doesn't support keyboard-interactive sign-in  
+- **Jump hosts** work (one hop)  
 - Host-key UX matches the mobile product behaviour (see [Troubleshooting](troubleshooting.md) if something looks off)  
 - Very large downloads are awkward on-device; prefer desktop for hundreds of MB  
 

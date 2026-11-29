@@ -2,10 +2,19 @@
 // Uiable Connect for Docker: serves the same UI (../src) as a web app and implements the window.uc channels over
 // HTTP (POST /api/call, /api/send) + Server-Sent Events (/api/events), backed by lib/core.js (ssh2). No extra deps.
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), os = require('os');
-const { makeSession, testConnection, testSudo, sudoExec, jumpSock, listDockerPs, sudoReadText, sudoWriteText, sudoList, sudoUploadPath, sudoCopySame, sudoRemove, sudoMkdir, sudoRename, sudoStageOut, copyAcross, friendlyFsError } = require('../lib/core');
+const { isNetworkError, makeSession, testConnection, testSudo, sudoExec, sudoCanNopass, inflightConnect, jumpSock, listDockerPs, sudoReadText, sudoWriteText, sudoList, sudoUploadPath, sudoCopySame, sudoRemove, sudoMkdir, sudoRename, sudoStageOut, copyAcross, friendlyFsError } = require('../lib/core');
 const net = require('net');
 const { Store } = require('../lib/store');
 const { History } = require('../lib/history');
+const { WebSessions, totpOk } = require('../lib/websessions');
+// Safety net: a dropped SSH connection must not kill the container's server. Known network errors are
+// logged and ignored; anything else is logged and the process exits (as Node would) so Docker restarts it.
+process.on('uncaughtException', e => {
+  if (isNetworkError(e)) { console.error('[uncaught network error, ignored]', (e && e.stack) || e); return; }
+  console.error('[uncaught exception]', (e && e.stack) || e); process.exit(1);
+});
+process.on('unhandledRejection', e => { if (isNetworkError(e)) return console.error('[unhandled network rejection, ignored]', (e && e.stack) || e);
+  console.error('[unhandled rejection]', (e && e.stack) || e); process.exit(1); });
 const VERSION = require('../package.json').version;
 const DATA = process.env.UC_DATA || '/data', PORT = Number(process.env.PORT || 8484), BIND = process.env.UC_BIND || '0.0.0.0';
 const FWD_BIND = process.env.UC_FWD_BIND || '0.0.0.0'; // forwards listen inside the container; publish the ports in compose
@@ -19,6 +28,7 @@ for (const part of (process.env.UC_FWD_PORTS || '8000-8099').split(',')) {
   for (let p = +m[1]; p <= +(m[2] || m[1]); p++) FWD_PORTS.add(p);
 }
 const PASSWORD = process.env.UC_PASSWORD || '';
+const TOTP = (process.env.UC_TOTP_SECRET || '').trim(); // optional 2FA (base32, any authenticator app)
 const ALLOWED = (process.env.UC_ALLOWED_HOSTS || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 fs.mkdirSync(DATA, { recursive: true });
 
@@ -37,34 +47,46 @@ const log = (id, ev, detail) => { if (store.setting('history', true)) { const s 
 
 // ---- sessions + events
 const sessions = new Map(), clients = new Set(), copies = new Map();
-const emit = d => { const line = `data: ${JSON.stringify(d)}\n\n`; for (const r of clients) r.write(line); };
+const connecting = new Map();
+// Events carry a sequence number and are kept in a ring buffer, so a browser that reconnects (EventSource sends
+// Last-Event-ID) gets everything it missed. BOOT changes on restart so the client knows to resync instead.
+const BOOT = crypto.randomBytes(6).toString('base64url'), RING_MAX = Number(process.env.UC_EVENT_RING || 5000), ring = [];
+let seq = 0;
+const sseLine = e => `id: ${BOOT}.${e.q}\ndata: ${JSON.stringify({ ...e.d, q: e.q, b: BOOT })}\n\n`;
+const emit = d => { const e = { q: ++seq, d }; ring.push(e); if (ring.length > RING_MAX) ring.shift(); const line = sseLine(e); for (const r of clients) r.write(line); };
+// -> events after lastId, or null when they're no longer in the buffer / from an older boot
+const replayFrom = lastId => { const m = /^([\w-]+)\.(\d+)$/.exec(String(lastId || '')); if (!m) return [];
+  if (m[1] !== BOOT) return null; const n = +m[2]; if (n >= seq) return []; if (!ring.length || ring[0].q > n + 1) return null; return ring.filter(e => e.q > n); };
+const sendSeen = new Map(); // client id -> highest batch number applied (so a retried /api/send isn't applied twice)
 const S = id => { const s = sessions.get(id); if (!s || s.closed) throw new Error('Not connected'); return s; };
 const checkFwdPort = f => { if (HOST_NET) return; const p = Number(f.localPort);
   if (!FWD_PORTS.has(p)) throw new Error(`Port ${p} isn't published by the container. Add -p ${p}:${p} (or the matching ports: line in compose) and set UC_FWD_PORTS to include it. Or switch to host networking — see docker-compose.yml.`); };
-const latestUiable = async () => { const r = await fetch('https://api.github.com/repos/AlfieeLawrence/uiable/releases/latest', { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Uiable-Connect' }, signal: AbortSignal.timeout(8000) });
-  if (!r.ok) return null; const j = await r.json(); const a = (j.assets || []).find(x => x.name === 'uiable.zip');
-  return { version: String(j.tag_name || '').replace(/^v/, ''), url: a ? a.browser_download_url : null, page: j.html_url }; };
+const latestUiable = () => require('../lib/uiable-release').latestUiable();
 const fwdStatuses = (s, sess) => sess.forwardStatus ? (s.forwards || []).map(f => sess.forwardStatus(f.id)) : [];
 const withJump = async srv => { if ((!srv.connType || srv.connType === 'ssh') && srv.jumpId && srv.jumpId !== srv.id) {
-  const j = store.full(srv.jumpId); if (j.jumpId === srv.id) delete j.jumpId; srv._sock = await jumpSock(j, srv.host, srv.port); } return srv; };
+  const j = withPrompt(store.full(srv.jumpId), srv.jumpId); if (j.jumpId === srv.id) delete j.jumpId; srv._sock = await jumpSock(j, srv.host, srv.port); } return srv; };
+// keyboard-interactive prompts that aren't a plain password prompt (OTP, Duo, verification code) are shown in the UI
+// ('kbd-prompt' event) and answered with kbd:answer; unanswered prompts time out (lib/core.js answerKbd).
+const kbdWait = new Map(); let kbdN = 0;
+const askPrompt = (id, q) => new Promise(res => { const reqId = 'k' + (++kbdN) + '-' + Date.now().toString(36); const d = { id, ev: 'kbd-prompt', reqId, ...q };
+  kbdWait.set(reqId, res); emit(d);
+  setTimeout(() => { if (kbdWait.delete(reqId)) { const c = { id, ev: 'kbd-cancel', reqId }; emit(c); res(null); } }, (Number(q.timeoutMs) || 120000) + 1000); });
+const withPrompt = (srv, id) => { srv.onPrompt = q => askPrompt(id, q); return srv; };
 const unJump = srv => { try { if (srv._sock) { srv._sock.destroy(); srv._sock._jumpClient && srv._sock._jumpClient.end(); } } catch {} };
 const spw = id => { const s = store.full(id); return s.sudoPassword || s.password || null; };
 const plain = p => Promise.resolve(p).catch(e => { throw friendlyFsError(e); });
+const { PART, fastReadStream } = require('../lib/transfer');
+// an aborted browser upload can still be draining into its .ucpart; finish it before measuring or resuming
+const activeUp = new Map(); // id\0dest -> { req, done }
+const settleUpload = async (id, dest) => { const a = activeUp.get(id + '\0' + dest); if (!a) return; try { a.req.destroy(); } catch {} await a.done; };
+const renameOver = async (sftp, a, b) => { if (typeof sftp.ext_openssh_rename === 'function' && await new Promise(r => { try { sftp.ext_openssh_rename(a, b, e => r(!e)); } catch { r(false); } })) return;
+  await new Promise(r => sftp.unlink(b, () => r())); await new Promise((ok, no) => sftp.rename(a, b, e => e ? no(e) : ok())); };
 // ---- Uiable dashboard proxy (web build). The raw SSH forward listens on a private loopback port; the
 // published port (default 8080) is an HTTP + WebSocket proxy in front of it that only rewrites the
 // framing headers, so the Uiable tab can show the dashboard in an <iframe>. Cookies, Host and Origin
 // pass through untouched, so Uiable's own login, CSRF and same-origin checks work as usual.
 const UI_INT = 'uiable-int';
-const cleanHost = h => { h = String(h || '').trim(); return /^[a-z0-9.\-]+(:\d+)?$|^\[[0-9a-f:.]+\](:\d+)?$/i.test(h) ? h : ''; };
-function connectOrigins(req) { const out = new Set(); if (!req) return out;
-  try { const o = req.headers.origin && new URL(req.headers.origin); if (o && /^https?:$/.test(o.protocol)) out.add(o.origin); } catch {}
-  const h = cleanHost(req.headers.host); if (h) { out.add('http://' + h); out.add('https://' + h); }
-  return out; }
-const HOP = ['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer'];
-function frameHeaders(h, anc) { const o = { ...h }; for (const k of HOP) delete o[k]; delete o['x-frame-options'];
-  const fa = 'frame-ancestors ' + ["'self'", ...anc].join(' ');
-  if (o['content-security-policy']) o['content-security-policy'] = [].concat(o['content-security-policy']).map(v => /frame-ancestors/i.test(v) ? v.replace(/frame-ancestors[^;]*/i, fa) : v + '; ' + fa);
-  return o; }
+const { cleanHost, connectOrigins, frameHeaders } = require('../lib/proxy-headers');
 async function startUiableProxy(sess, f, anc) {
   if (!sess.startForward) throw new Error('Uiable needs an SSH connection');
   const ex = sess.forwards.get(f.id);
@@ -95,35 +117,40 @@ async function startUiableProxy(sess, f, anc) {
 const H = {
   'servers:list': () => store.list().map(s => ({ ...s, connected: sessions.has(s.id) && !sessions.get(s.id).closed, fwdStatus: sessions.has(s.id) ? fwdStatuses(s, sessions.get(s.id)) : [] })),
   'servers:save': s => { const id = store.upsert(s); log(id, 'server-saved', `${s.username ? s.username + '@' : ''}${s.host || s.serialPath || ''}`); return id; },
-  'servers:delete': id => { if (sessions.has(id)) sessions.get(id).end(); sessions.delete(id); log(id, 'server-deleted'); store.remove(id); },
+  'servers:delete': id => { connecting.delete(id); if (sessions.has(id)) sessions.get(id).end(); sessions.delete(id); log(id, 'server-deleted'); store.remove(id); },
   'servers:forwards': (id, fw) => store.setForwards(id, fw),
   'servers:hostkey': (id, fp) => store.setHostKey(id, fp),
   'servers:alerts': (id, r) => store.setAlerts(id, r),
-  'servers:test': async s => { const full = { ...s }; if (s.id) { const saved = store.full(s.id); for (const k of ['password', 'privateKey', 'passphrase', 'sudoPassword']) if (!full[k]) full[k] = saved[k]; }
+  'servers:test': async s => { const full = withPrompt(store.withKey({ ...s }), s.id || null); if (s.id) { const saved = store.full(s.id); for (const k of ['password', 'privateKey', 'passphrase', 'sudoPassword']) if (!full[k]) full[k] = saved[k]; }
     try { await withJump(full); return await testConnection(full); } finally { unJump(full); } },
-  'sudo:test': async (s, pw) => { const full = { ...s }; if (s.id) { const saved = store.full(s.id); for (const k of ['password', 'privateKey', 'passphrase', 'sudoPassword']) if (!full[k]) full[k] = saved[k]; }
+  'sudo:test': async (s, pw) => { const full = withPrompt(store.withKey({ ...s }), s.id || null); if (s.id) { const saved = store.full(s.id); for (const k of ['password', 'privateKey', 'passphrase', 'sudoPassword']) if (!full[k]) full[k] = saved[k]; }
     try { await withJump(full); return await testSudo(full, pw); } finally { unJump(full); } },
   'servers:dup': id => { const f = store.full(id); delete f.id; delete f.hostKey; f.name = (f.name || f.host || 'server') + ' copy'; return store.upsert(f); },
   'servers:clearhostkey': id => { if (store.tmp && store.tmp.has(id)) { store.tmp.get(id).hostKey = null; return true; } store.clearHostKey(id); return true; },
   'servers:importSsh': () => [], // the container has no ~/.ssh/config to import
   'snippets:list': () => store.snippets(), 'snippets:save': l => store.setSnippets(l),
   'backup:export': () => { log(null, 'backup-export'); return store.exportAll(); },
-  'backup:import': (d, mode) => { if (mode === 'replace') { for (const s of sessions.values()) s.end(); sessions.clear(); } const n = store.importAll(d, mode); log(null, 'backup-import', `${n} server(s), ${mode}`); return n; },
+  'backup:import': (d, mode) => { if (mode === 'replace') { connecting.clear(); for (const s of sessions.values()) s.end(); sessions.clear(); } const n = store.importAll(d, mode); log(null, 'backup-import', `${n} server(s), ${mode}`); return n; },
   'serial:list': () => { throw new Error('Serial ports are not reachable from inside Docker'); },
-  'conn:connect': async id => { if (sessions.has(id) && !sessions.get(id).closed) return true; const srv = await withJump(store.full(id));
-    const s = makeSession(srv, (ev, d) => { if (ev === 'closed') log(id, 'connection-lost'); emit({ id, ev, ...d }); });
-    try { await s.connect(); } catch (e) { unJump(srv); throw e; } sessions.set(id, s);
+  'conn:connect': id => inflightConnect(connecting, id, async () => {
+    const cur = sessions.get(id); if (cur && !cur.closed) return true;
+    const srv = await withJump(withPrompt(store.full(id), id));
+    const s = makeSession(srv, (ev, d) => { if (ev === 'closed') log(id, 'connection-lost'); emit({ id, ev, ...d, ...(ev === 'closed' && s.manual ? { manual: true } : {}) }); });
+    try { await s.connect(); } catch (e) { unJump(srv); throw e; }
+    const live = sessions.get(id); if (live && !live.closed) { try { if (live !== s) s.end(); } catch {} return true; }
+    if (!connecting.has(id)) { try { s.end(); } catch {} throw new Error('Connection cancelled'); }
+    sessions.set(id, s);
     log(id, 'connected', srv.connType === 'serial' ? `${srv.serialPath}` : srv.connType === 'local' ? 'local shell' : `${srv.username || ''}@${srv.host}:${srv.port}`);
     if (s.startForward) for (const f of srv.forwards || []) if (f.auto) { if (f.dir === 'remote' && s.startRemote) s.startRemote(f).catch(e => emit({ id, ev: 'toast', message: e.message }));
       else { try { checkFwdPort(f); s.startForward({ ...f, bind: FWD_BIND }).catch(e => emit({ id, ev: 'toast', message: e.message })); } catch (e) { emit({ id, ev: 'toast', message: e.message }); } } }
-    return true; },
+    return true; }),
   'conn:quick': async v => { const srv = { id: 'q' + Date.now(), name: v.host, host: String(v.host || '').trim(), port: Number(v.port) || 22, username: String(v.username || 'root').trim(), auth: 'password', connType: 'ssh', quick: true, forwards: [] };
     if (!srv.host) throw new Error('Host is required'); if (v.password) srv.password = v.password; store.putTemp(srv);
-    try { const s = makeSession(srv, (ev, d) => { if (ev === 'closed') log(srv.id, 'connection-lost'); emit({ id: srv.id, ev, ...d }); });
+    try { const s = makeSession(srv, (ev, d) => { if (ev === 'closed') log(srv.id, 'connection-lost'); emit({ id: srv.id, ev, ...d, ...(ev === 'closed' && s.manual ? { manual: true } : {}) }); });
       await s.connect(); sessions.set(srv.id, s); log(srv.id, 'connected', `${srv.username}@${srv.host}`); return srv.id; }
     catch (e) { store.rmTemp(srv.id); throw e; } },
-  'servers:purgetemp': id => { const s = sessions.get(id); if (s) s.end(); sessions.delete(id); store.rmTemp(id); return true; },
-  'conn:disconnect': id => { const s = sessions.get(id); if (s) { s.end(); log(id, 'disconnected'); } sessions.delete(id); },
+  'servers:purgetemp': id => { connecting.delete(id); const s = sessions.get(id); if (s) s.end(); sessions.delete(id); store.rmTemp(id); return true; },
+  'conn:disconnect': id => { connecting.delete(id); const s = sessions.get(id); if (s) { s.end(); log(id, 'disconnected'); } sessions.delete(id); },
   'fwd:start': (id, f) => { if (f.dir === 'remote') { log(id, 'forward-start', `${f.name || f.id} ${f.remoteHost}:${f.remotePort} -> ${f.localHost || 'container'}:${f.localPort}`);
       return S(id).startRemote(f); } // remote forwards don't open a container port — no publish check
     checkFwdPort(f); log(id, 'forward-start', `${f.name || f.id} :${f.localPort} -> ${f.remoteHost}:${f.remotePort}`); return S(id).startForward({ ...f, bind: FWD_BIND }); },
@@ -132,6 +159,8 @@ const H = {
   'stats': id => S(id).stats(),
   'exec': (id, cmd, t) => S(id).exec(String(cmd), { timeout: Math.min(Number(t) || 20000, 180000) }),
   'sudo:exec': (id, cmd, pw) => { log(id, 'exec-sudo', cmd); const srv = store.full(id); return sudoExec(S(id), String(cmd), pw || srv.sudoPassword || srv.password || null, { timeout: 180000 }); },
+  'sudo:nopass': id => sudoCanNopass(S(id)),
+  'kbd:answer': (reqId, answers) => { const r = kbdWait.get(String(reqId)); if (!r) return false; kbdWait.delete(String(reqId)); r(Array.isArray(answers) ? answers.map(x => String(x ?? '')) : null); return true; },
   'uiable:detect': (id, port) => S(id).detectUiable ? S(id).detectUiable(port) : { reachable: false },
   'uiable:latest': latestUiable,
   // Same published port as before, but served by a small header-rewriting proxy so the dashboard can also
@@ -147,7 +176,10 @@ const H = {
   'app:selfupdate': () => ({ docker: true }), // update = pull the new image; the UI shows the commands
   'app:focusWin': async () => true,
   'app:version': () => VERSION,
-  'app:info': () => ({ platform: 'web', os: 'docker', hostNet: HOST_NET, fwdPorts: HOST_NET ? [] : [...FWD_PORTS].sort((a, b) => a - b) }),
+  'auth:sessions': function () { return { enabled: !!PASSWORD, totp: !!TOTP, list: PASSWORD ? SESS.list(this && this.who && this.who.id) : [] }; },
+  'auth:revoke': function (id) { if (!PASSWORD) return false; const ok = SESS.revoke(String(id)); kick([String(id)]); return ok; },
+  'auth:revokeAll': function () { if (!PASSWORD) return 0; const me = this && this.who && this.who.id; const ids = SESS.list(me).filter(x => !x.current).map(x => x.id); const n = SESS.revokeAll(me); kick(ids); return n; },
+  'app:info': () => ({ platform: 'web', os: 'docker', auth: !!PASSWORD, totp: !!TOTP, hostNet: HOST_NET, fwdPorts: HOST_NET ? [] : [...FWD_PORTS].sort((a, b) => a - b) }),
   'history:list': n => hist.list(Math.min(Number(n) || 300, 2000)),
   'history:clear': () => hist.clear(),
   'history:get': () => store.setting('history', true),
@@ -169,7 +201,15 @@ const H = {
     try { return await plain(copyAcross(S(id), String(src), dst, String(dstDir), { srcSudo: !!srcSudo, srcPw: srcSudo ? spw(id) : null, dstSudo: !!sudo, dstPw: sudo ? spw(toId) : null },
       pr => emit({ id, ev: 'progress', cx, ...pr }), () => ab.dead)); }
     finally { copies.delete(cx); } },
-  'fs:cancel': cx => { const c = copies.get(cx); if (c) c.dead = true; return true; },
+  ...require('../lib/uiable-alerts').channels({ store, session: S }),
+  ...require('../lib/keys').keyChannels({ store, S, testConnection, log, withJump, unJump }),
+  'fs:cancel': (cx, keep) => { const c = copies.get(cx); if (c) { c.dead = true; c.keep = !!keep; } return true; },
+  // C8 (web uploads): a kept partial "<dest>.ucpart" -> its size and the SHA-256 of its last 64 KB, so the browser can resume
+  'fs:partCheck': async (id, dest) => { await settleUpload(id, String(dest)); const sftp = await S(id).sftp(); const part = String(dest) + PART;
+    const st = await new Promise(r => sftp.stat(part, (e, x) => r(e ? null : x))); if (!st || !st.size) return { size: 0 };
+    const n = Math.min(65536, st.size); const b = await new Promise((ok, no) => { const c = []; const rs = sftp.createReadStream(part, { start: st.size - n, end: st.size - 1 }); rs.on('data', x => c.push(x)); rs.on('error', no); rs.on('end', () => ok(Buffer.concat(c))); });
+    return { size: st.size, tail: n, sha256: require('crypto').createHash('sha256').update(b).digest('hex') }; },
+  'fs:dropPart': async (id, dest) => { await settleUpload(id, String(dest)); const sftp = await S(id).sftp(); await new Promise(r => sftp.unlink(String(dest) + PART, () => r())); return true; },
   'lfs:home': () => { throw new Error('Not available in the web version'); },
   'lfs:list': () => { throw new Error('Not available in the web version'); },
   'net:scan': async () => { const bases = new Set();
@@ -186,18 +226,24 @@ const H = {
   'net:ping': id => new Promise(r => { const s = store.full(id); if (!s.host) return r(null); const t = Date.now();
     const k = net.connect({ host: s.host, port: Number(s.port) || 22, timeout: 3000 });
     k.once('connect', () => { k.destroy(); r(Date.now() - t); }); k.once('error', () => r(null)); k.once('timeout', () => { k.destroy(); r(null); }); }),
-  'docker:ps': async id => {
+  'docker:ps': async (id, o) => {
     const srv = store.full(id);
-    return listDockerPs(S(id), { sudoPw: srv.sudoPassword || srv.password || null });
+    return listDockerPs(S(id), { sudoPw: srv.sudoPassword || srv.password || null, all: !!(o && o.all), preferSudo: !!(o && o.sudo) });
   },
 };
 const SEND = { 'shell:write': (id, sid, d) => sessions.get(id)?.shellWrite(sid, d), 'shell:resize': (id, sid, c, r) => sessions.get(id)?.shellResize(sid, c, r), 'shell:close': (id, sid) => sessions.get(id)?.shellClose(sid) };
 
 // ---- auth (optional UC_PASSWORD) + host/origin checks (DNS rebinding, CSRF)
-const TOKEN = PASSWORD ? crypto.createHmac('sha256', KEY).update('login:' + PASSWORD).digest('base64url') : '';
+// Random per-sign-in session tokens (stored hashed in DATA/sessions.json): logout revokes, "sign out everywhere"
+// revokes all, tokens rotate daily and expire after 7 days idle / 30 days total. UC_PASSWORD is still the login.
+const SESS = new WebSessions(path.join(DATA, 'sessions.json'));
 const cookies = req => Object.fromEntries((req.headers.cookie || '').split(';').map(c => c.trim().split('=')).filter(a => a.length === 2));
 const sha = x => crypto.createHash('sha256').update(String(x)).digest();
-const authed = req => !PASSWORD || crypto.timingSafeEqual(sha(cookies(req).uc_auth || ''), sha(TOKEN));
+const secureCookie = req => req.headers['x-forwarded-proto'] === 'https' || !!req.socket.encrypted;
+const authCookie = (req, token, maxAge = 2592000) => `uc_auth=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secureCookie(req) ? '; Secure' : ''}`;
+const authed = req => { if (!PASSWORD) return { id: 'open' }; return SESS.check(cookies(req).uc_auth || ''); };
+const sseBySession = new Map(); // session id -> Set(res) so a revoked session's event stream is closed at once
+const kick = ids => { for (const id of ids) { for (const r of sseBySession.get(id) || []) { try { r.end(); } catch {} } sseBySession.delete(id); } };
 const hostOk = req => { const h = String(req.headers.host || '').toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
   return PASSWORD || ['localhost', '127.0.0.1', '::1'].includes(h) || ALLOWED.includes(h); };
 const originOk = req => { const o = req.headers.origin; if (!o) return true; try { return new URL(o).host === req.headers.host; } catch { return false; } };
@@ -212,10 +258,10 @@ const INDEX = fs.readFileSync(path.join(SRC, 'index.html'), 'utf8')
   .replace('<script src="app.js"></script>', '<script src="web-bridge.js"></script><script src="app.js"></script>');
 const CSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.github.com; frame-ancestors 'none'";
 const LOGIN = err => `<!doctype html><html data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Uiable Connect</title><link rel="stylesheet" href="base.css"></head>
-<body style="display:grid;place-items:center;min-height:100vh"><form method="post" action="login" class="card" style="width:320px"><h3>Uiable Connect</h3>${err ? '<p class="pill err">Wrong password</p>' : ''}<label class="field"><span>Password</span><input type="password" name="password" autofocus></label><button class="primary" style="width:100%;justify-content:center">Sign in</button></form></body></html>`;
+<body style="display:grid;place-items:center;min-height:100vh"><form method="post" action="login" class="card" style="width:320px"><h3>Uiable Connect</h3>${err ? `<p class="pill err">${TOTP ? 'Wrong password or code' : 'Wrong password'}</p>` : ''}<label class="field"><span>Password</span><input type="password" name="password" autofocus autocomplete="current-password"></label>${TOTP ? '<label class="field"><span>Authenticator code</span><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7"></label>' : ''}<button class="primary" style="width:100%;justify-content:center">Sign in</button></form></body></html>`;
 // frame-src: the Uiable tab frames the dashboard proxy on another published port of the same host
 const cspFor = res => { const h = cleanHost(res.req && res.req.headers.host).replace(/:\d+$/, ''); return h ? CSP + `; frame-src 'self' http://${h}:* https://${h}:*` : CSP; };
-const head = (res, code, type, extra = {}) => res.writeHead(code, { 'Content-Type': type, 'Content-Security-Policy': cspFor(res), 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-cache', ...extra });
+const head = (res, code, type, extra = {}) => res.writeHead(code, { 'Content-Type': type, 'Content-Security-Policy': cspFor(res), 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'Cache-Control': 'no-cache', ...extra });
 const body = (req, max = 64 * 1024 * 1024) => new Promise((ok, no) => { const b = []; let n = 0; req.on('data', c => { n += c.length; if (n > max) { no(new Error('Too large')); req.destroy(); } else b.push(c); }); req.on('end', () => ok(Buffer.concat(b))); req.on('error', no); });
 const json = (res, code, o) => { head(res, code, 'application/json'); res.end(JSON.stringify(o)); };
 
@@ -227,19 +273,33 @@ const server = http.createServer(async (req, res) => {
     if (p === '/login' && PASSWORD) {
       if (req.method === 'POST') { const ip = req.socket.remoteAddress; const f = fails.get(ip) || [0, 0];
         if (f[1] > Date.now()) { head(res, 429, 'text/plain'); return res.end('Too many attempts, wait a minute'); }
-        const pw = new URLSearchParams((await body(req, 4096)).toString()).get('password') || '';
-        const ok = crypto.timingSafeEqual(crypto.createHash('sha256').update(pw).digest(), crypto.createHash('sha256').update(PASSWORD).digest());
+        const form = new URLSearchParams((await body(req, 4096)).toString()); const pw = form.get('password') || '';
+        const ok = crypto.timingSafeEqual(sha(pw), sha(PASSWORD)) && (!TOTP || totpOk(TOTP, form.get('code')));
         if (!ok) { f[0]++; if (f[0] >= 5) { f[0] = 0; f[1] = Date.now() + 60000; } fails.set(ip, f); head(res, 401, 'text/html; charset=utf-8'); return res.end(LOGIN(true)); }
-        fails.delete(ip); res.writeHead(303, { Location: './', 'Set-Cookie': `uc_auth=${TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000` }); return res.end(); }
+        fails.delete(ip); const { token } = SESS.create({ ip, ua: req.headers['user-agent'] });
+        res.writeHead(303, { Location: './', 'Set-Cookie': authCookie(req, token) }); return res.end(); }
       head(res, 200, 'text/html; charset=utf-8'); return res.end(LOGIN(false)); }
+    if (p === '/logout' && req.method === 'POST') { const tok = cookies(req).uc_auth || ''; const w = PASSWORD ? SESS.check(tok) : null; if (w) kick([w.id]); SESS.revokeToken(tok);
+      res.writeHead(303, { Location: PASSWORD ? 'login' : './', 'Set-Cookie': authCookie(req, '', 0) }); return res.end(); }
     const pub = p === '/base.css' || p === '/favicon.svg';
-    if (!pub && !authed(req)) { if (p.startsWith('/api/')) return json(res, 401, { ok: false, error: 'Signed out' }); res.writeHead(303, { Location: '/login' }); return res.end(); }
-    if (p === '/api/events') { res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' }); res.write(': hi\n\n');
-      clients.add(res); const t = setInterval(() => res.write(': ping\n\n'), 25000); req.on('close', () => { clearInterval(t); clients.delete(res); }); return; }
+    const who = pub ? null : authed(req);
+    if (!pub && !who) { if (p.startsWith('/api/')) return json(res, 401, { ok: false, error: 'Signed out' }); res.writeHead(303, { Location: '/login' }); return res.end(); }
+    if (who && who.rotate) res.setHeader('Set-Cookie', authCookie(req, who.rotate));
+    if (p === '/api/events') { res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' }); res.write(`retry: 2000\n: hi ${BOOT}\n\n`);
+      const last = req.headers['last-event-id'] || u.searchParams.get('last'); const missed = last ? replayFrom(last) : [];
+      if (missed === null) res.write(`data: ${JSON.stringify({ ev: 'resync', b: BOOT, q: seq })}\n\n`); else for (const e of missed) res.write(sseLine(e));
+      clients.add(res); const sid = who.id; if (!sseBySession.has(sid)) sseBySession.set(sid, new Set()); sseBySession.get(sid).add(res);
+      const t = setInterval(() => res.write(': ping\n\n'), 25000); req.on('close', () => { clearInterval(t); clients.delete(res); sseBySession.get(sid)?.delete(res); }); return; }
     if (p === '/api/call' && req.method === 'POST') { const { ch, a } = JSON.parse((await body(req, 16 * 1024 * 1024)).toString());
       const fn = Object.prototype.hasOwnProperty.call(H, ch) && H[ch]; if (!fn) return json(res, 404, { ok: false, error: 'Unknown channel ' + ch });
-      try { return json(res, 200, { ok: true, data: await fn.apply({ req }, Array.isArray(a) ? a : []) }); } catch (e) { return json(res, 200, { ok: false, error: e.message || String(e) }); } }
-    if (p === '/api/send' && req.method === 'POST') { for (const [ch, ...a] of JSON.parse((await body(req, 4 * 1024 * 1024)).toString())) { const f = Object.prototype.hasOwnProperty.call(SEND, ch) && SEND[ch]; if (f) f(...a); } res.writeHead(204); return res.end(); }
+      try { return json(res, 200, { ok: true, data: await fn.apply({ req, who }, Array.isArray(a) ? a : []) }); } catch (e) { return json(res, 200, { ok: false, error: e.message || String(e) }); } }
+    if (p === '/api/send' && req.method === 'POST') { const m = JSON.parse((await body(req, 4 * 1024 * 1024)).toString());
+      // { c: client id, n: batch number, b: [[ch, ...args]] } — batches are applied once, in order; plain arrays still work
+      const batch = Array.isArray(m) ? m : (Array.isArray(m.b) ? m.b : []);
+      if (!Array.isArray(m) && m.c) { const c = String(m.c).slice(0, 64), n = Number(m.n) || 0, done = sendSeen.get(c) || 0;
+        if (n <= done) { res.writeHead(204); return res.end(); } // already applied (the response was lost) — don't type it twice
+        sendSeen.set(c, n); if (sendSeen.size > 500) sendSeen.delete(sendSeen.keys().next().value); }
+      for (const [ch, ...a] of batch) { const f = Object.prototype.hasOwnProperty.call(SEND, ch) && SEND[ch]; if (f) f(...a); } res.writeHead(204); return res.end(); }
     if (p === '/api/upload' && req.method === 'POST') { const id = u.searchParams.get('id'), dest = u.searchParams.get('path'), useSudo = u.searchParams.get('sudo') === '1';
       const tot = Number(req.headers['content-length']) || 0; let t = 0, last = 0; const name = dest.split('/').pop();
       if (useSudo) {
@@ -253,9 +313,18 @@ const server = http.createServer(async (req, res) => {
         if (r.code) return json(res, 200, { ok: false, error: (r.err || r.out || 'sudo upload failed').trim().split('\n').pop() });
         log(id, 'upload-sudo', dest); return json(res, 200, { ok: true, data: true });
       }
-      const sftp = await S(id).sftp();
-      await plain(new Promise((ok, no) => { const w = sftp.createWriteStream(dest); w.on('error', no); w.on('close', ok); req.on('data', c => { t += c.length; if (Date.now() - last > 300) { last = Date.now(); emit({ id, ev: 'progress', name, t, tot }); } }); req.pipe(w); }));
-      log(id, 'upload', dest); return json(res, 200, { ok: true, data: true }); }
+      // C8: written to <dest>.ucpart and renamed when complete; ?offset=N appends to a kept partial of exactly N bytes
+      const sftp = await S(id).sftp(); const part = dest + PART, off = Math.max(0, Number(u.searchParams.get('offset')) || 0), cx = u.searchParams.get('cx') || undefined;
+      await settleUpload(id, dest); let fin; const done = new Promise(r => { fin = r; }); activeUp.set(id + '\0' + dest, { req, done });
+      try {
+      if (off) { const st = await new Promise(r => sftp.stat(part, (e, x) => r(e ? null : x))); if (!st || st.size !== off) { req.resume(); return json(res, 200, { ok: false, error: 'The partial file changed — start the upload again', code: 'PART_MISMATCH' }); } }
+      t = off; let aborted = false; req.on('aborted', () => { aborted = true; });
+      await plain(new Promise((ok, no) => { const w = sftp.createWriteStream(part, { flags: off ? 'r+' : 'w', start: off }); w.on('error', no); w.on('close', ok); req.on('close', () => { if (aborted || !req.complete) w.end(); });
+        req.on('data', c => { t += c.length; if (Date.now() - last > 300) { last = Date.now(); emit({ id, ev: 'progress', name, t, tot: off + tot, from: off, cx, rz: 1 }); } }); req.pipe(w); }));
+      if (aborted || !req.complete) return; // partial kept; the browser drops it (fs:dropPart) unless you chose to keep it
+      await renameOver(sftp, part, dest);
+      log(id, off ? 'upload-resumed' : 'upload', dest); return json(res, 200, { ok: true, data: { resumedFrom: off } });
+      } finally { fin(); if (activeUp.get(id + '\0' + dest)?.done === done) activeUp.delete(id + '\0' + dest); } }
 
     if (p === '/api/download') { const id = u.searchParams.get('id'), useSudo = u.searchParams.get('sudo') === '1'; let rp = u.searchParams.get('path'); const s = S(id); const name = path.posix.basename(rp) || 'download';
       log(id, useSudo ? 'download-sudo' : 'download', rp);
@@ -268,7 +337,7 @@ const server = http.createServer(async (req, res) => {
         const sftp = await s.sftp();
         const st = await new Promise((ok, no) => sftp.stat(rp, (e, x) => e ? no(e) : ok(x))); // fail before headers so the error is readable
         res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': st.size, 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}` });
-        await new Promise(ok => { const rs = sftp.createReadStream(rp); rs.on('error', () => { res.destroy(); ok(); }); res.on('close', ok); rs.pipe(res); });
+        await new Promise(ok => { const rs = fastReadStream(sftp, rp, { total: st.size }); rs.on('error', () => { res.destroy(); ok(); }); res.on('close', () => { rs.destroy(); ok(); }); rs.pipe(res); }); // browser cancel closes res
         return;
       } catch (e) { if (!res.headersSent) { head(res, 403, 'text/plain; charset=utf-8'); return res.end((useSudo ? e : friendlyFsError(e)).message || String(e)); } res.destroy(); return; }
       finally { if (staged) staged.cleanup(); } }

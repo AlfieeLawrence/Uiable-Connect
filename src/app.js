@@ -15,9 +15,13 @@ function toast(msg, err) {
 }
 // Raw SFTP permission errors (e.g. iOS "{35}(code: SSH_FX_PERMISSION_DENIED, ...)") -> say what to do instead.
 const fsPermMsg = 'Permission denied — this SSH user can\'t access that path. Tick “Use sudo” in Files (needs a sudo password on the connection) and try again.';
-const friendlyErr = e => { const m = String((e && e.message) || e || ''); if (/SSH_FX_PERMISSION_DENIED|^\{\d+\}\(code:/.test(m) || (/^permission denied$/i.test(m.trim()))) { try { e.message = fsPermMsg; } catch {} return fsPermMsg; } return m; };
+const ipcDropped = e => /reply was never sent/i.test(String((e && e.message) || e || ''));
+const friendlyErr = e => { const m = String((e && e.message) || e || ''); if (ipcDropped(m)) return 'The app was busy and did not finish talking to the connection — if it is already up, it will show as connected.'; if (/SSH_FX_PERMISSION_DENIED|^\{\d+\}\(code:/.test(m) || (/^permission denied$/i.test(m.trim()))) { try { e.message = fsPermMsg; } catch {} return fsPermMsg; } return m; };
 const call = (...a) => uc.call(...a).catch(e => { try { e._toasted = true; } catch {} toast(friendlyErr(e), true); throw e; });
 const quietCall = (...a) => uc.call(...a); // no auto-toast — caller shows one message
+// A file dropped outside the Files pane must not navigate the page (Electron would load the file and drop pending IPC).
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => { if (!e.target.closest('.fpane, .files')) e.preventDefault(); });
 
 /** Bring the Electron window forward and focus the first field in a modal (xterm steals focus otherwise). */
 function focusModal(m) {
@@ -32,9 +36,34 @@ function focusModal(m) {
 let servers = [], APP = { platform: 'desktop' };
 const st = {}; // per-server UI state
 const S = id => st[id] ||= { terms: [], activeTerm: null, files: {}, peer: null, sel: new Set(), uiable: null, stats: null };
-let panes = [{ srv: null, tab: 'overview' }];
+// Every pane has a stable key (k): terminal tabs belong to a pane, not to the server, so two panes on the same
+// server each keep their own tab strip and xterm instances (see TG).
+const paneKey = () => 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const mkPane = (srv = null, tab = 'overview') => ({ k: paneKey(), srv, tab });
+let panes = [mkPane()];
 let focusPane = 0;
-try { const p = JSON.parse(localStorage.getItem('uc.panes') || 'null'); if (Array.isArray(p) && p.length) panes = p.slice(0, 2).map(x => ({ srv: x.srv || null, tab: x.tab || 'overview' })); } catch {}
+try { const p = JSON.parse(localStorage.getItem('uc.panes') || 'null'); if (Array.isArray(p) && p.length) panes = p.slice(0, 2).map(x => ({ k: typeof x.k === 'string' && x.k ? x.k : paneKey(), srv: x.srv || null, tab: x.tab || 'overview' }));
+  if (panes.length === 2 && panes[0].k === panes[1].k) panes[1].k = paneKey(); } catch {}
+// Terminal state of one pane on one server: { k, terms, activeTerm, activeTermB, termSplit, termFocus, termUseSudo, termRoot, closing, … }
+const TG = (u, k) => { const tg = u.tg ||= {}; k = k || 'main'; return tg[k] ||= { k, terms: [], activeTerm: null, activeTermB: null, termSplit: false, termFocus: 'a', termUseSudo: false, termRoot: false }; };
+const termGroups = u => Object.values((u && u.tg) || {});
+const allTerms = u => termGroups(u).flatMap(g => g.terms);
+// the terminal group the focused pane uses for this server (openSrvTab always opens in the focused pane)
+const curTG = id => TG(S(id), panes[focusPane] && panes[focusPane].k);
+// a closed pane's terminals move into the pane that stays, so no shell is lost
+function mergePaneTerms(fromK, toK) {
+  if (!fromK || fromK === toK) return;
+  for (const u of Object.values(st)) { const g = u.tg && u.tg[fromK]; if (!g) continue; delete u.tg[fromK];
+    const t = TG(u, toK); t.terms.push(...g.terms); (t.closing ||= []).push(...(g.closing || []));
+    if (!t.activeTerm) t.activeTerm = g.activeTerm; if (!t.activeTermB) t.activeTermB = g.activeTermB;
+    if (!t.terms.some(x => x.sid === t.activeTerm)) t.activeTerm = t.terms[0]?.sid || null; }
+}
+// Files state of one pane on one server (cwd, selection, two-pane peer): same idea as TG
+const FSG = (u, k) => { const fp = u.fp ||= {}; k = k || 'main'; return fp[k] ||= { k, f1: {}, f2: {}, peer: null }; };
+const fileGroups = u => Object.values((u && u.fp) || {});
+const curFS = id => FSG(S(id), panes[focusPane] && panes[focusPane].k);
+// focus the pane that owns a terminal group (falls back to the focused pane)
+const focusPaneOf = k => { const i = panes.findIndex(p => p.k === k); if (i >= 0) focusPane = i; };
 const ON_MOBILE = !!window.UC_MOBILE;
 const ON_WEB = !!window.UC_WEB && !ON_MOBILE; // Docker / browser build (server/web/web-bridge.js)
 // Narrow browser windows (<= 760px) turn the sidebar into a drawer. The phone app adds its own burger (mobile.js);
@@ -55,8 +84,8 @@ const curSrv = () => servers.find(s => s.id === cur());
 // in-memory state) and is switched OFF whenever a connection is opened, reopened or closed — including a
 // peer pane in another connection's Files view that points at this server. The saved sudo password stays.
 const resetSudo = id => { for (const [k, u] of Object.entries(st)) {
-  if (k === id) { u.termUseSudo = false; u.termRoot = false; if (u.f1) u.f1.useSudo = false; if (u.f2 && u.peer === id) u.f2.useSudo = false; }
-  else if (u.peer === id && u.f2) u.f2.useSudo = false; } };
+  if (k === id) { u.sudoNopass = false; for (const g of termGroups(u)) { g.termUseSudo = false; g.termRoot = false; } }
+  for (const f of fileGroups(u)) { if (k === id) f.f1.useSudo = false; if (f.peer === id) f.f2.useSudo = false; } } };
 const anyPane = (id, tab) => panes.some(p => p.srv === id && p.tab === tab);
 const isSsh = s => !s || !s.connType || s.connType === 'ssh';
 const hasUiableTab = s => {
@@ -243,12 +272,14 @@ setInterval(async () => {
 }, 10000);
 
 // ---------- panes / main layout
-let statsTimer = null; function stopStats() { clearTimeout(statsTimer); statsTimer = null; }
+// one stats poll per Overview pane; renderMain stops them all before drawing the panes again
+const statsTimers = new Set(); function stopStats() { for (const t of statsTimers) clearTimeout(t); statsTimers.clear(); }
 function renderMain() {
   stopStats(); const host = $('#panes');
   host.classList.toggle('split', panes.length > 1);
   host.innerHTML = '';
-  panes.forEach((p, i) => { const sec = el(`<section class="pane ${i === focusPane ? 'focus' : ''}" data-i="${i}"></section>`); sec.addEventListener('pointerdown', () => { if (focusPane !== i) { focusPane = i; renderSide(); renderMain(); } }); host.append(sec); renderPane(sec, p, i); });
+  panes.forEach((p, i) => { const sec = el(`<section class="pane ${i === focusPane ? 'focus' : ''}" data-i="${i}"></section>`); sec.addEventListener('pointerdown', () => { if (focusPane !== i) { focusPane = i; // just move the focus ring: redrawing both panes here would swallow this click
+      host.querySelectorAll(':scope > .pane').forEach((x, j) => x.classList.toggle('focus', j === i)); renderSide(); } }); host.append(sec); renderPane(sec, p, i); });
   persistPanes();
 }
 function renderPane(sec, p, i) {
@@ -289,9 +320,9 @@ function renderPane(sec, p, i) {
   $('#edit', sec).onclick = () => editServer(s);
   if ($('#conn', sec)) $('#conn', sec).onclick = () => connect(s.id);
   const wk = $('#wake', sec); if (wk) wk.onclick = () => call('net:wol', s.id).then(() => toast('Wake packet sent — give it a moment, then connect'));
-  if ($('#disc', sec)) $('#disc', sec).onclick = async () => { u.userClosed = true; await call(s.quick ? 'servers:purgetemp' : 'conn:disconnect', s.id); u.terms.forEach(t => t.term.dispose()); u.terms = []; u.uiable = null; resetSudo(s.id); refresh(); };
-  const ps = $('#psplit', sec); if (ps) ps.onclick = () => { panes.push({ srv: s.id, tab: 'terminal' }); focusPane = panes.length - 1; renderSide(); renderMain(); };
-  const pc = $('#pclose', sec); if (pc) pc.onclick = () => { panes.splice(i, 1); if (!panes.length) panes = [{ srv: null, tab: 'overview' }]; focusPane = Math.max(0, i - 1); renderSide(); renderMain(); };
+  if ($('#disc', sec)) $('#disc', sec).onclick = async () => { u.userClosed = true; await call(s.quick ? 'servers:purgetemp' : 'conn:disconnect', s.id); allTerms(u).forEach(t => { try { t.term.dispose(); t.node.remove(); } catch {} }); for (const g of termGroups(u)) g.terms = []; u.uiable = null; resetSudo(s.id); refresh(); };
+  const ps = $('#psplit', sec); if (ps) ps.onclick = () => { panes.push(mkPane(s.id, 'terminal')); focusPane = panes.length - 1; renderSide(); renderMain(); };
+  const pc = $('#pclose', sec); if (pc) pc.onclick = () => { const [gone] = panes.splice(i, 1); if (!panes.length) panes = [mkPane()]; mergePaneTerms(gone && gone.k, panes[0].k); focusPane = Math.max(0, i - 1); renderSide(); renderMain(); };
   sec.querySelectorAll('.tabs button[data-t]').forEach(b => b.onclick = () => { p.tab = b.dataset.t; renderMain(); });
   const more = $('.tabs [data-more]', sec); if (more) more.onclick = async () => { const rest = tabs.filter(t => !shownTabs.includes(t) || t === p.tab);
     const t = await pickList('More sections', rest.map(t => UX.TAB_LABEL[t] || t), rest); if (t) { p.tab = t; renderMain(); } };
@@ -300,7 +331,7 @@ function renderPane(sec, p, i) {
   const bell = $('.ph-bell', sec); if (bell) { bell.onclick = () => UX.openBell(bell); UX.badge(); }
   uiPill(sec, s, u);
   UX.onView(s, p.tab);
-  ({ overview: vOverview, terminal: vTerminal, files: vFiles, containers: CT.view, forwards: vForwards, health: vHealth, alerts: vAlerts, history: vHistory, uiable: vUiable })[p.tab](s, u, $('#view', sec), sec);
+  ({ overview: vOverview, terminal: vTerminal, files: vFiles, containers: CT.view, forwards: vForwards, health: vHealth, alerts: vAlerts, history: vHistory, uiable: vUiable })[p.tab](s, u, $('#view', sec), sec, p);
 }
 const notConn = s => `<div class="empty"><div class="ux-empty"><div class="ux-empty-ico">${UX.icon('server')}</div><h3>${esc(s.name || s.host || 'This connection')} is offline</h3><p class="muted">Connect to open the terminal, files, containers and live stats.</p><div class="ux-empty-acts"><button class="primary" data-act="connect" data-id="${s.id}">Connect</button>${s.mac ? `<button class="ghost" data-act="wake" data-id="${s.id}">⚡ Wake on LAN</button>` : ''}</div></div></div>`;
 
@@ -315,15 +346,40 @@ function trustPrompt(s, k) { return new Promise(res => {
     <footer><span class="spacer"></span><button id="c">Cancel</button><button class="${k.changed ? 'danger' : 'primary'}" id="ok">${k.changed ? 'Trust new key' : 'Trust and connect'}</button></footer></div></div>`);
   document.body.append(m); focusModal(m); m.querySelector('#c').onclick = () => { m.remove(); res(false); }; m.querySelector('#ok').onclick = () => { m.remove(); res(true); }; }); }
 async function connect(id) {
+  const u = S(id);
+  if (u._connecting) return u._connecting; // same in-flight connect: don't start a second handshake
   const s = servers.find(x => x.id === id); const btns = document.querySelectorAll('#conn'); btns.forEach(b => { b.disabled = true; b.textContent = 'Connecting…'; });
   resetSudo(id);
-  try { try { await uc.call('conn:connect', id); }
-    catch (e) { const k = hostKeyErr(e); if (!k) throw e;
-      if (!await trustPrompt(s || {}, k)) { refresh(); return; } await call('servers:hostkey', id, k.fp); await uc.call('conn:connect', id); }
+  const afterUp = async () => {
     refresh(); // show connected right away; detection + latency fill in async
     uc.call('net:ping', id).then(ms => { S(id).lat = ms; if (anyPane(id)) renderMain(); }).catch(() => {});
-    if (s && isSsh(s)) { S(id).uiable = await uc.call('uiable:detect', id).catch(() => null); if (anyPane(id)) renderMain(); MD.pollAlerts(s); } }
-  catch (e) { toast('Could not connect: ' + e.message, true); refresh(); }
+    if (s && isSsh(s)) { S(id).uiable = await uc.call('uiable:detect', id).catch(() => null); if (anyPane(id)) renderMain(); MD.pollAlerts(s); }
+  };
+  const listedUp = async () => {
+    await refresh();
+    const now = servers.find(x => x.id === id);
+    return !!(now && now.connected);
+  };
+  u._connecting = (async () => {
+    try {
+      try { await uc.call('conn:connect', id); }
+      catch (e) { const k = hostKeyErr(e); if (k) {
+          if (!await trustPrompt(s || {}, k)) { refresh(); return; } await call('servers:hostkey', id, k.fp); await uc.call('conn:connect', id); }
+        else if (ipcDropped(e)) {
+          // Renderer reloaded, frame gone, or a dropped file navigated the page — the main-process
+          // connect (and any upload) may still have finished. Never show this as a connection failure
+          // if the session is up.
+          if (await listedUp()) { await afterUp(); return; }
+          toast('Could not confirm the connection — if it is already up, it will show as connected', true);
+          return;
+        } else throw e; }
+      await afterUp();
+    } catch (e) {
+      if (ipcDropped(e) && await listedUp()) { await afterUp(); return; }
+      toast('Could not connect: ' + friendlyErr(e), true); refresh();
+    }
+  })().finally(() => { if (u._connecting) delete u._connecting; });
+  return u._connecting;
 }
 function uiPill(sec, s, u) {
   const p = $('#uiPill', sec); if (!p) return;
@@ -618,7 +674,8 @@ function vOverview(s, u, v) {
     <div class="metric-cols">${gridHtml}</div>`;
     bindMetricUi();
   };
-  const tick = async () => { if (!anyPane(s.id, 'overview')) return; if (!u.statsBusy) { u.statsBusy = true; try { onStats(s, await uc.call('stats', s.id)); } catch {} u.statsBusy = false; } if (anyPane(s.id, 'overview')) { draw(); statsTimer = setTimeout(tick, document.hidden ? 15000 : 3000); } };
+  const tick = async () => { if (!v.isConnected || !anyPane(s.id, 'overview')) return; if (!u.statsBusy) { u.statsBusy = true; try { onStats(s, await uc.call('stats', s.id)); } catch {} u.statsBusy = false; }
+    if (v.isConnected && anyPane(s.id, 'overview')) { draw(); const t = setTimeout(() => { statsTimers.delete(t); tick(); }, document.hidden ? 15000 : 3000); statsTimers.add(t); } };
   draw(); tick();
 }
 
@@ -655,21 +712,27 @@ const TERM_THEMES = {
   monokai: { background: '#272822', foreground: '#f8f8f2', cursor: '#f92672' },
 };
 const termTheme = () => TERM_THEMES[localStorage.getItem('uc.ttheme') || 'dark'] || TERM_THEMES.dark;
-function vTerminal(s, u, v) {
-  if (!s.connected) { v.innerHTML = notConn(s); return; }
+function vTerminal(s, u, v, sec, p) {
+  // Each pane has its own terminal tabs (TG): two panes on the same server never share tab strips, xterm
+  // nodes, Use sudo or the inner ⇄ Split. Lookups stay inside this pane's view (v).
+  const g = TG(u, p && p.k);
+  // only the focused pane takes keyboard focus: renderMain redraws both panes, and the last one drawn must not
+  // steal the keys from the pane that was just clicked
+  const mayFocus = () => !document.querySelector('.modal-bg') && (!p || panes[focusPane] === p);
+  if (!s.connected && !(window.RECON && RECON.active(s.id) && allTerms(S(s.id)).length)) { v.innerHTML = notConn(s); return; } // tabs stay visible while auto-reconnecting
   const MAX_TERM_TABS = 12;
   const TERM_TAB_WARN = 10;
-  u.termSplit = !!u.termSplit && !ON_MOBILE;
-  u.termUseSudo = !!u.termUseSudo; u.termRoot = !!(u.termRoot && u.termUseSudo);
-  v.innerHTML = `<div class="termwrap"><div class="row"><div class="seg" id="ttabs"></div><button class="sm" id="newT" title="New tab (Ctrl+T) · max ${MAX_TERM_TABS}">+ Tab</button>${isSsh(s) ? '<button class="sm" id="tmuxT" title="New tab attached to a tmux session on the server — it keeps running if you disconnect">+ tmux</button><button class="sm" id="dockT" title="Open a shell inside a running Docker container on the server">◫ Docker</button><span class="term-sudo-wrap" id="tsWrap"><label class="row small term-sudo" style="gap:6px;margin:0" title="New tabs open a root shell that keeps your environment (sudo -s), using the saved sudo password. Hover or press ▾ for Use root."><input type="checkbox" id="termSudo"> <span id="tsLbl">Use sudo</span></label><button class="sm ts-more" id="tsMore" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="tsPop" title="More sudo options" aria-label="More sudo options">▾</button><div class="sudo-pop" id="tsPop" role="group" aria-label="Elevation mode"><label class="row small" style="gap:8px;margin:0"><input type="checkbox" id="termRoot"> <span><b>Use root</b><br><span class="muted">Full root login (sudo -i): root’s HOME, PATH and folder</span></span></label></div></span>' : ''}<button class="sm" id="snipB" title="Saved commands">⌘ Scripts</button>${!ON_MOBILE ? '<button class="sm" id="termSplit" title="Show two terminals side by side">⇄ Split</button>' : ''}<span class="spacer"></span><span class="muted small" id="tabHint"></span><button class="sm" id="findB" title="Search in the terminal (Ctrl+F)" aria-label="Search"><svg class="foot-ico" viewBox="0 0 24 24" aria-hidden="true" style="width:1.1em;height:1.1em;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round"><circle cx="11" cy="11" r="6"/><path d="m20 20-3.5-3.5"/></svg></button></div>
-    <div class="termhosts ${u.termSplit ? 'split' : ''}" id="ths"><div class="termhost" id="th" data-side="a"></div><div class="termhost ${u.termSplit ? '' : 'hidden'}" id="th2" data-side="b"></div></div>
+  g.termSplit = !!g.termSplit && !ON_MOBILE;
+  g.termUseSudo = !!g.termUseSudo; g.termRoot = !!(g.termRoot && g.termUseSudo);
+  v.innerHTML = `<div class="termwrap"><div class="row"><div class="seg" id="ttabs"></div><button class="sm" id="newT" title="New tab (Ctrl+T) · max ${MAX_TERM_TABS}">+ Tab</button>${isSsh(s) ? '<button class="sm" id="tmuxT" title="New tab attached to a tmux session on the server — it keeps running if you disconnect">+ tmux</button><button class="sm" id="dockT" title="Open a shell inside a Docker container on the server (stopped ones can be started first)">◫ Docker</button><span class="term-sudo-wrap" id="tsWrap"><label class="row small term-sudo" style="gap:6px;margin:0" title="New tabs open a root shell that keeps your environment (sudo -s), using the saved sudo password. Hover or press ▾ for Use root."><input type="checkbox" id="termSudo"> <span id="tsLbl">Use sudo</span></label><button class="sm ts-more" id="tsMore" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="tsPop" title="More sudo options" aria-label="More sudo options">▾</button><div class="sudo-pop" id="tsPop" role="group" aria-label="Elevation mode"><label class="row small" style="gap:8px;margin:0"><input type="checkbox" id="termRoot"> <span><b>Use root</b><br><span class="muted">Full root login (sudo -i): root’s HOME, PATH and folder</span></span></label></div></span>' : ''}<button class="sm" id="snipB" title="Saved commands">⌘ Scripts</button>${!ON_MOBILE ? '<button class="sm" id="termSplit" title="Show two terminals side by side">⇄ Split</button>' : ''}<span class="spacer"></span><span class="muted small" id="tabHint"></span><button class="sm" id="findB" title="Search in the terminal (Ctrl+F)" aria-label="Search"><svg class="foot-ico" viewBox="0 0 24 24" aria-hidden="true" style="width:1.1em;height:1.1em;stroke:currentColor;fill:none;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round"><circle cx="11" cy="11" r="6"/><path d="m20 20-3.5-3.5"/></svg></button></div>
+    <div class="termhosts ${g.termSplit ? 'split' : ''}" id="ths"><div class="termhost" id="th" data-side="a"></div><div class="termhost ${g.termSplit ? '' : 'hidden'}" id="th2" data-side="b"></div></div>
     <div class="findbar hidden" id="fb"><input id="fbi" placeholder="Find in terminal…"><button class="sm" id="fbp" title="Previous">↑</button><button class="sm" id="fbn" title="Next">↓</button><button class="sm" id="fbx">✕</button></div></div>`;
   const syncAddBtns = () => {
-    const full = u.terms.length >= MAX_TERM_TABS;
+    const total = allTerms(u).length, full = total >= MAX_TERM_TABS; // the limit counts every pane's tabs on this connection
     const hint = $('#tabHint', v);
     if (hint) {
-      if (full) hint.textContent = `${u.terms.length}/${MAX_TERM_TABS} tabs (limit)`;
-      else if (u.terms.length >= TERM_TAB_WARN) hint.textContent = `${u.terms.length}/${MAX_TERM_TABS} tabs`;
+      if (full) hint.textContent = `${total}/${MAX_TERM_TABS} tabs (limit)`;
+      else if (total >= TERM_TAB_WARN) hint.textContent = `${total}/${MAX_TERM_TABS} tabs`;
       else hint.textContent = '';
     }
     for (const id of ['newT', 'tmuxT', 'dockT']) {
@@ -679,26 +742,26 @@ function vTerminal(s, u, v) {
       b.title = full ? `Tab limit reached (${MAX_TERM_TABS}) — close one to open another` : b.getAttribute('data-title-base') || b.title;
       if (!b.getAttribute('data-title-base')) b.setAttribute('data-title-base', b.title);
     }
-    const sp = $('#termSplit', v); if (sp) sp.classList.toggle('active', !!u.termSplit);
+    const sp = $('#termSplit', v); if (sp) sp.classList.toggle('active', !!g.termSplit);
   };
   const draw = () => {
-    const a = u.activeTerm, b = u.activeTermB;
-    $('#ttabs').innerHTML = u.terms.map((t, i) => {
-      const on = t.sid === a || (u.termSplit && t.sid === b);
-      const mark = u.termSplit ? (t.sid === a ? '·L ' : t.sid === b ? '·R ' : '') : '';
+    const a = g.activeTerm, b = g.activeTermB;
+    $('#ttabs', v).innerHTML = g.terms.map((t, i) => {
+      const on = t.sid === a || (g.termSplit && t.sid === b);
+      const mark = g.termSplit ? (t.sid === a ? '·L ' : t.sid === b ? '·R ' : '') : '';
       const lab = t.label || ('Tab ' + (i + 1));
       const sudoMark = t.sudo ? ` <span class="pill ${t.sudo === 'root' ? 'err' : 'ok'} tmode" style="padding:0 5px;font-size:10px">${t.sudo === 'root' ? 'root' : 'sudo'}</span>` : '';
       return `<button class="${on ? 'active' : ''}" data-s="${t.sid}" aria-pressed="${on}">${mark}${esc(lab)}${sudoMark} <span data-x="${t.sid}" class="tclose" role="button" aria-label="Close ${esc(lab)}" title="Close (undo for a few seconds)">✕</span></button>`;
     }).join('');
-    $('#ttabs').querySelectorAll('button').forEach(btn => btn.onclick = (e) => {
-      if (e.target.dataset.x) { closeTermUndo(s, u, e.target.dataset.x); return; }
+    $('#ttabs', v).querySelectorAll('button').forEach(btn => btn.onclick = (e) => {
+      if (e.target.dataset.x) { closeTermUndo(s, g, e.target.dataset.x); return; }
       const sid = btn.dataset.s;
-      if (u.termSplit && u.termFocus === 'b') {
-        if (sid === u.activeTerm) { /* swap */ u.activeTerm = u.activeTermB; u.activeTermB = sid; }
-        else u.activeTermB = sid;
+      if (g.termSplit && g.termFocus === 'b') {
+        if (sid === g.activeTerm) { /* swap */ g.activeTerm = g.activeTermB; g.activeTermB = sid; }
+        else g.activeTermB = sid;
       } else {
-        if (u.termSplit && sid === u.activeTermB) { u.activeTermB = u.activeTerm; u.activeTerm = sid; }
-        else u.activeTerm = sid;
+        if (g.termSplit && sid === g.activeTermB) { g.activeTermB = g.activeTerm; g.activeTerm = sid; }
+        else g.activeTerm = sid;
       }
       show();
     });
@@ -707,7 +770,7 @@ function vTerminal(s, u, v) {
   const place = (host, sid) => {
     if (!host) return;
     [...host.children].forEach(c => { c.style.display = 'none'; });
-    const t = u.terms.find(x => x.sid === sid); if (!t) return;
+    const t = g.terms.find(x => x.sid === sid); if (!t) return;
     if (t.node.parentNode !== host) host.append(t.node);
     t.node.style.display = '';
     requestAnimationFrame(() => { try { t.fit.fit(); } catch {} });
@@ -715,40 +778,40 @@ function vTerminal(s, u, v) {
   const show = () => {
     draw();
     const th = $('#th', v), th2 = $('#th2', v);
-    if (u.termSplit) {
+    if (g.termSplit) {
       th2.classList.remove('hidden');
-      if (!u.activeTermB || u.activeTermB === u.activeTerm) {
-        const other = u.terms.find(t => t.sid !== u.activeTerm);
-        u.activeTermB = other ? other.sid : u.activeTerm;
+      if (!g.activeTermB || g.activeTermB === g.activeTerm) {
+        const other = g.terms.find(t => t.sid !== g.activeTerm);
+        g.activeTermB = other ? other.sid : g.activeTerm;
       }
-      place(th, u.activeTerm);
-      place(th2, u.activeTermB);
+      place(th, g.activeTerm);
+      place(th2, g.activeTermB);
       requestAnimationFrame(() => {
-        const ta = u.terms.find(t => t.sid === u.activeTerm);
-        const tb = u.terms.find(t => t.sid === u.activeTermB);
+        const ta = g.terms.find(t => t.sid === g.activeTerm);
+        const tb = g.terms.find(t => t.sid === g.activeTermB);
         if (ta) try { ta.fit.fit(); } catch {}
         if (tb) try { tb.fit.fit(); } catch {}
-        if (!document.querySelector('.modal-bg')) {
-          const focus = u.termFocus === 'b' ? tb : ta;
+        if (mayFocus()) {
+          const focus = g.termFocus === 'b' ? tb : ta;
           if (focus) focus.term.focus();
         }
       });
     } else {
       th2.classList.add('hidden');
       // move all nodes under th for single view
-      for (const t of u.terms) if (t.node.parentNode !== th) th.append(t.node);
-      place(th, u.activeTerm);
+      for (const t of g.terms) if (t.node.parentNode !== th) th.append(t.node);
+      place(th, g.activeTerm);
       requestAnimationFrame(() => {
-        const t = u.terms.find(x => x.sid === u.activeTerm);
-        if (t) { try { t.fit.fit(); } catch {} if (!document.querySelector('.modal-bg')) t.term.focus(); }
+        const t = g.terms.find(x => x.sid === g.activeTerm);
+        if (t) { try { t.fit.fit(); } catch {} if (mayFocus()) t.term.focus(); }
       });
     }
   };
   { const th = $('#th', v), th2 = $('#th2', v);
-    if (th) th.onpointerdown = () => { u.termFocus = 'a'; };
-    if (th2) th2.onpointerdown = () => { u.termFocus = 'b'; }; }
+    if (th) th.onpointerdown = () => { g.termFocus = 'a'; };
+    if (th2) th2.onpointerdown = () => { g.termFocus = 'b'; }; }
   const newT = async (runCmd, label) => {
-    if (u.terms.length >= MAX_TERM_TABS) {
+    if (allTerms(u).length >= MAX_TERM_TABS) {
       toast(`Tab limit is ${MAX_TERM_TABS} — close one to open another`, true);
       syncAddBtns();
       return;
@@ -761,10 +824,10 @@ function vTerminal(s, u, v) {
     term.onData(d => uc.send('shell:write', s.id, sid, d));
     termClipboard(term, node);
     term.onResize(({ cols, rows }) => uc.send('shell:resize', s.id, sid, cols, rows));
-    const asSudo = !!u.termUseSudo && isSsh(s), mode = asSudo ? (u.termRoot ? 'root' : 'sudo') : null;
+    const asSudo = !!g.termUseSudo && isSsh(s), mode = asSudo ? (g.termRoot ? 'root' : 'sudo') : null;
     if (asSudo) await ensureSudoForFiles(s.id);
-    u.terms.push({ sid, term, fit, search, node, label, sudo: mode || false }); // the sudo/root pill marks the mode
-    if (u.termSplit && u.termFocus === 'b') u.activeTermB = sid; else u.activeTerm = sid;
+    g.terms.push({ sid, term, fit, search, node, label, sudo: mode || false }); // the sudo/root pill marks the mode
+    if (g.termSplit && g.termFocus === 'b') g.activeTermB = sid; else g.activeTerm = sid;
     await call('shell:open', s.id, sid, term.cols, term.rows, mode === 'root' ? 'root' : asSudo || undefined);
     if (runCmd) uc.send('shell:write', s.id, sid, runCmd.replace(/\r?\n/g, '\r') + '\r');
     show();
@@ -772,42 +835,42 @@ function vTerminal(s, u, v) {
   // find bar: searches the focused terminal via the search addon
   const fb = $('#fb', v), fbi = $('#fbi', v);
   const curSearch = () => {
-    const sid = (u.termSplit && u.termFocus === 'b') ? u.activeTermB : u.activeTerm;
-    return u.terms.find(t => t.sid === sid)?.search;
+    const sid = (g.termSplit && g.termFocus === 'b') ? g.activeTermB : g.activeTerm;
+    return g.terms.find(t => t.sid === sid)?.search;
   };
   const find = dir => { const sa = curSearch(); if (sa && fbi.value) dir < 0 ? sa.findPrevious(fbi.value) : sa.findNext(fbi.value); };
-  u.search = { open() { fb.classList.remove('hidden'); fbi.focus(); fbi.select(); }, close() { fb.classList.add('hidden'); curSearch()?.clearSelection(); } };
-  $('#findB', v).onclick = () => fb.classList.contains('hidden') ? u.search.open() : u.search.close();
-  $('#fbx', v).onclick = () => u.search.close();
+  g.search = { open() { fb.classList.remove('hidden'); fbi.focus(); fbi.select(); }, close() { fb.classList.add('hidden'); curSearch()?.clearSelection(); } };
+  $('#findB', v).onclick = () => fb.classList.contains('hidden') ? g.search.open() : g.search.close();
+  $('#fbx', v).onclick = () => g.search.close();
   $('#fbn', v).onclick = () => find(1); $('#fbp', v).onclick = () => find(-1);
-  fbi.oninput = () => find(1); fbi.onkeydown = e => { if (e.key === 'Enter') find(e.shiftKey ? -1 : 1); if (e.key === 'Escape') u.search.close(); };
-  $('#newT', v).onclick = () => newT(); u.newT = newT; u.redrawTerms = show;
+  fbi.oninput = () => find(1); fbi.onkeydown = e => { if (e.key === 'Enter') find(e.shiftKey ? -1 : 1); if (e.key === 'Escape') g.search.close(); };
+  $('#newT', v).onclick = () => newT(); g.newT = newT; g.redrawTerms = show;
   // Files → Open in terminal: cd in the focused tab (open one if needed)
-  if (u.pendingTermCmd) {
-    const cmd = u.pendingTermCmd; delete u.pendingTermCmd;
+  if (g.pendingTermCmd) {
+    const cmd = g.pendingTermCmd; delete g.pendingTermCmd;
     (async () => {
-      if (!u.terms.length) await newT(cmd);
+      if (!g.terms.length) await newT(cmd);
       else {
-        const sid = u.activeTerm || u.terms[0].sid;
+        const sid = g.activeTerm || g.terms[0].sid;
         uc.send('shell:write', s.id, sid, cmd.replace(/\r?\n/g, '\r') + '\r');
         show();
-        try { u.terms.find(x => x.sid === sid)?.term.focus(); } catch {}
+        try { g.terms.find(x => x.sid === sid)?.term.focus(); } catch {}
       }
     })();
   }
   // Use sudo (root shell, your environment) / Use root (full root login). Never stored; off after every (re)connect.
   const sudoCb = $('#termSudo', v), rootCb = $('#termRoot', v), tsWrap = $('#tsWrap', v), tsMore = $('#tsMore', v);
   if (sudoCb) {
-    const syncMode = () => { sudoCb.checked = !!u.termUseSudo; rootCb.checked = !!u.termRoot;
-      tsWrap.dataset.mode = u.termRoot ? 'root' : u.termUseSudo ? 'sudo' : '';
-      $('#tsLbl', v).textContent = u.termRoot ? 'Use root' : 'Use sudo'; };
+    const syncMode = () => { sudoCb.checked = !!g.termUseSudo; rootCb.checked = !!g.termRoot;
+      tsWrap.dataset.mode = g.termRoot ? 'root' : g.termUseSudo ? 'sudo' : '';
+      $('#tsLbl', v).textContent = g.termRoot ? 'Use root' : 'Use sudo'; };
     const popOpen = on => { tsWrap.classList.toggle('open', on); tsMore.setAttribute('aria-expanded', on ? 'true' : 'false'); };
-    const enable = async root => { try { await ensureSudoForFiles(s.id); u.termUseSudo = true; u.termRoot = !!root;
+    const enable = async root => { try { await ensureSudoForFiles(s.id); g.termUseSudo = true; g.termRoot = !!root;
         toast(root ? 'New tabs open a full root login (Use root)' : 'New tabs open a root shell with your environment (Use sudo)'); }
-      catch (e) { u.termUseSudo = false; u.termRoot = false; toast(e.message || String(e), true); } syncMode(); };
+      catch (e) { g.termUseSudo = false; g.termRoot = false; toast(e.message || String(e), true); } syncMode(); };
     syncMode();
-    sudoCb.onchange = () => { if (sudoCb.checked) enable(false); else { u.termUseSudo = false; u.termRoot = false; syncMode(); } };
-    rootCb.onchange = () => { if (rootCb.checked) enable(true); else { u.termRoot = false; syncMode(); toast(u.termUseSudo ? 'Back to Use sudo (your environment)' : 'Use root off'); } popOpen(false); rootCb.blur(); };
+    sudoCb.onchange = () => { if (sudoCb.checked) enable(false); else { g.termUseSudo = false; g.termRoot = false; syncMode(); } };
+    rootCb.onchange = () => { if (rootCb.checked) enable(true); else { g.termRoot = false; syncMode(); toast(g.termUseSudo ? 'Back to Use sudo (your environment)' : 'Use root off'); } popOpen(false); rootCb.blur(); };
     tsMore.onclick = e => { e.stopPropagation(); popOpen(!tsWrap.classList.contains('open')); };
     // touch: long-press the label opens the menu instead of toggling
     let lp = null; const lbl = tsWrap.querySelector('label.term-sudo');
@@ -820,68 +883,92 @@ function vTerminal(s, u, v) {
   }
   const tm = $('#tmuxT', v); if (tm) tm.onclick = () => newT('tmux new-session -A -s uiable || tmux new-session -s uiable', 'tmux');
   const dk = $('#dockT', v); if (dk) dk.onclick = async () => {
-    let cs;
-    try { cs = await call('docker:ps', s.id); }
-    catch (e) { return toast(e.message || String(e), true); }
-    if (!cs.length) return toast('No running containers on this server', true);
-    const c = cs.length === 1 ? cs[0].name : await pickList('Shell into container', cs.map(x => x.name + '  ·  ' + x.image), cs.map(x => x.name));
-    if (c) newT(`docker exec -it ${c} bash 2>/dev/null || docker exec -it ${c} sh`, '◫ ' + c); };
-  $('#snipB', v).onclick = () => snippetsDialog(s, u);
+    // Lists running AND stopped containers (docker ps -a). Row click (or 1–9) opens a shell; Start / Stop / Restart /
+    // Resume run in place (Stop and Restart confirm first). Use sudo: docker goes through sudo like the terminal tabs.
+    const sudo = !!g.termUseSudo, o = { sudo };
+    const c = await pickDocker(s, o);
+    if (!c) return;
+    if (c.state !== 'running') {
+      const verb = c.state === 'paused' ? 'unpause' : 'start', V = verb === 'start' ? 'Start' : 'Resume';
+      if (!await UX.confirm({ title: `${V} ${c.name}?`, body: `<p><b>${esc(c.name)}</b> is not running (<span class="mono">${esc(c.status || c.state)}</span>). ${V} it and open a shell inside it?</p>`, ok: `${V} and open shell` })) return;
+      toast(`${verb === 'start' ? 'Starting' : 'Resuming'} ${c.name}…`);
+      try { await CT.run(s, `${verb} ${c.id}`, { timeout: 60000, sudo }); }
+      catch (e) { return toast(`Couldn't ${verb} ${c.name}: ${e.message}`, true); }
+      let st = '';
+      for (let i = 0; i < 20; i++) { // wait until it is really up (a container can exit straight away)
+        st = String(await CT.run(s, `inspect -f '{{.State.Status}}' ${c.id}`, o).catch(() => '')).trim();
+        if (st === 'running' || (i > 2 && /^(exited|dead)$/.test(st))) break;
+        await new Promise(r => setTimeout(r, 500));
+      }
+      S(s.id).ctAt = 0;
+      if (st !== 'running') return toast(`${c.name} started but isn't running (${st || 'unknown'}). Check its logs in the Containers tab.`, true);
+    }
+    newT(`docker exec -it ${c.name} bash 2>/dev/null || docker exec -it ${c.name} sh`, '◫ ' + c.name); };
+  $('#snipB', v).onclick = () => snippetsDialog(s, g);
   const spb = $('#termSplit', v);
   if (spb) spb.onclick = async () => {
-    u.termSplit = !u.termSplit;
-    if (u.termSplit) {
-      if (u.terms.length < 2) await newT();
-      if (!u.activeTermB || u.activeTermB === u.activeTerm) {
-        const other = u.terms.find(t => t.sid !== u.activeTerm);
-        u.activeTermB = other ? other.sid : u.activeTerm;
+    g.termSplit = !g.termSplit;
+    if (g.termSplit) {
+      if (g.terms.length < 2) await newT();
+      if (!g.activeTermB || g.activeTermB === g.activeTerm) {
+        const other = g.terms.find(t => t.sid !== g.activeTerm);
+        g.activeTermB = other ? other.sid : g.activeTerm;
       }
-      u.termFocus = 'a';
+      g.termFocus = 'a';
     }
-    $('#ths', v).classList.toggle('split', !!u.termSplit);
+    $('#ths', v).classList.toggle('split', !!g.termSplit);
     show();
   };
-  if (u.pendingNewT) { const x = u.pendingNewT; delete u.pendingNewT; newT(x.cmd, x.label); }
-  else if (!u.terms.length) newT(); else show();
+  if (g.pendingNewT) { const x = g.pendingNewT; delete g.pendingNewT; newT(x.cmd, x.label); }
+  else if (!g.terms.length) newT(); else show();
 }
 // Closing a terminal tab is undoable: the shell keeps running (output still lands in it) until the toast expires.
-function closeTermUndo(s, u, sid) {
+function closeTermUndo(s, u, sid) { // u: the pane's terminal group (TG)
   const i = u.terms.findIndex(t => t.sid === sid); if (i < 0) return;
   const t = u.terms[i], lab = t.label || ('Tab ' + (i + 1));
   const redraw = () => { if (anyPane(s.id, 'terminal')) u.redrawTerms?.(); };
+  const owner = () => panes.some(p => p.k === u.k && p.srv === s.id && p.tab === 'terminal');
   UX.undoable({ msg: `Closed ${lab}`, srv: s.id, tab: 'terminal', ms: 6000,
     apply: () => { u.terms.splice(i, 1); (u.closing ||= []).push(t); t.node.style.display = 'none';
       if (u.activeTerm === sid) u.activeTerm = u.terms[Math.min(i, u.terms.length - 1)]?.sid;
       if (u.activeTermB === sid) u.activeTermB = u.terms.find(x => x.sid !== u.activeTerm)?.sid || u.activeTerm; redraw(); },
     commit: () => { u.closing = (u.closing || []).filter(x => x !== t); try { t.term.dispose(); t.node.remove(); } catch {} uc.send('shell:close', s.id, sid); },
     revert: () => { u.closing = (u.closing || []).filter(x => x !== t); if (!servers.find(x => x.id === s.id)?.connected) return toast('That connection has closed', true);
-      u.terms.splice(Math.min(i, u.terms.length), 0, t); u.activeTerm = sid; anyPane(s.id, 'terminal') ? redraw() : openSrvTab(s, 'terminal'); } });
+      u.terms.splice(Math.min(i, u.terms.length), 0, t); u.activeTerm = sid; if (owner()) redraw(); else { focusPaneOf(u.k); openSrvTab(s, 'terminal'); } } });
 }
 uc.on(d => {
   const u = S(d.id);
-  if (d.ev === 'shell-data') (u.terms.find(t => t.sid === d.sid) || (u.closing || []).find(t => t.sid === d.sid))?.term.write(d.data);
-  else if (d.ev === 'shell-exit') { const i = u.terms.findIndex(t => t.sid === d.sid); if (i >= 0) { u.terms[i].term.dispose(); u.terms[i].node.remove(); u.terms.splice(i, 1); }
-    if (u.activeTerm === d.sid) u.activeTerm = u.terms.find(t => t.sid !== u.activeTermB)?.sid || u.terms[0]?.sid;
-    if (u.activeTermB === d.sid) u.activeTermB = u.terms.find(t => t.sid !== u.activeTerm)?.sid || u.terms[0]?.sid;
-    if (anyPane(d.id, 'terminal')) u.redrawTerms?.(); }
+  if (d.ev === 'shell-data') { for (const g of termGroups(u)) { const t = g.terms.find(t => t.sid === d.sid) || (g.closing || []).find(t => t.sid === d.sid); if (t) { t.term.write(d.data); break; } } }
+  else if (d.ev === 'shell-exit') { if (d.lost && window.RECON && RECON.active(d.id)) return; // tab kept for auto-reconnect
+    for (const g of termGroups(u)) { const i = g.terms.findIndex(t => t.sid === d.sid); if (i < 0) continue;
+    g.terms[i].term.dispose(); g.terms[i].node.remove(); g.terms.splice(i, 1);
+    if (g.activeTerm === d.sid) g.activeTerm = g.terms.find(t => t.sid !== g.activeTermB)?.sid || g.terms[0]?.sid;
+    if (g.activeTermB === d.sid) g.activeTermB = g.terms.find(t => t.sid !== g.activeTerm)?.sid || g.terms[0]?.sid;
+    if (panes.some(p => p.k === g.k && p.srv === d.id && p.tab === 'terminal')) g.redrawTerms?.(); } }
   else if (d.ev === 'closed') { resetSudo(d.id); const s = servers.find(x => x.id === d.id); const r = s && rulesFor(s).find(x => x.metric === 'disconnect');
-    if (s && !u.userClosed && r?.enabled) raiseAlert(s, 'Disconnected unexpectedly'); else toast('Connection closed', !u.userClosed); u.userClosed = false; u.terms = []; u.statsHist = []; u.statsSince = null; u.stats = null;
+    if (window.RECON && RECON.lost(s, u, d)) { if (r?.enabled) raiseAlert(s, 'Disconnected unexpectedly — reconnecting'); u.statsHist = []; u.statsSince = null; u.stats = null; refresh(); return; }
+    if (s && !u.userClosed && !(d && d.manual) && r?.enabled) raiseAlert(s, 'Disconnected unexpectedly'); else toast('Connection closed', !u.userClosed && !(d && d.manual)); u.userClosed = false; for (const g of termGroups(u)) g.terms = []; u.statsHist = []; u.statsSince = null; u.stats = null;
     if (s && s.quick) uc.call('servers:purgetemp', d.id).catch(() => {});
     refresh(); }
   else if (d.ev === 'progress') { let p = $('#prog'); if (!p) { p = el('<div id="prog" class="pill prog"></div>'); document.body.append(p); }
-    p.innerHTML = `<span>${esc(d.name)} ${d.tot ? Math.round(100 * d.t / d.tot) + '%' : fmtB(d.t)}</span><i class="pbar"><b style="width:${d.tot ? Math.round(100 * d.t / d.tot) : 0}%"></b></i>${d.cx ? '<b class="pcx" title="Cancel">✕</b>' : ''}`;
-    const x = p.querySelector('.pcx'); if (x) x.onclick = () => { uc.call('fs:cancel', d.cx).catch(() => {}); p.remove(); };
-    clearTimeout(p._t); p._t = setTimeout(() => p.remove(), 1500); }
+    if (p._ask && p._cx === d.cx) return; // the cancel question is showing for this transfer
+    p._cx = d.cx; p._ask = false;
+    p.innerHTML = `<span>${esc(d.name)} ${d.tot ? Math.round(100 * d.t / d.tot) + '%' : fmtB(d.t)}${d.from ? ` <span class="muted">· resumed at ${fmtB(d.from)}</span>` : ''}</span><i class="pbar"><b style="width:${d.tot ? Math.round(100 * d.t / d.tot) : 0}%"></b></i>${d.cx ? '<b class="pcx" title="Cancel" role="button" tabindex="0">✕</b>' : ''}`;
+    const x = p.querySelector('.pcx'); if (x) x.onclick = () => { if (!d.rz) { uc.call('fs:cancel', d.cx).catch(() => {}); p.remove(); return; }
+      // C8: resumable transfers ask whether to keep the partial file
+      p._ask = true; clearTimeout(p._t); p.innerHTML = `<span>Cancel ${esc(d.name)}?</span><button class="sm" data-k="0">Delete partial file</button><button class="sm" data-k="1">Keep to resume</button><button class="sm" data-k="n">Continue</button>`;
+      p.querySelectorAll('button').forEach(b => b.onclick = () => { if (b.dataset.k === 'n') { p._ask = false; p._t = setTimeout(() => p.remove(), 4000); return; } uc.call('fs:cancel', d.cx, b.dataset.k === '1').catch(() => {}); p.remove(); }); };
+    clearTimeout(p._t); p._t = setTimeout(() => { if (!p._ask) p.remove(); }, 1500); }
   else if (d.ev === 'toast') toast(d.message, true);
 });
-window.addEventListener('resize', () => { for (const p of panes) { if (p.tab !== 'terminal') continue; const u = S(p.srv); const fitSid = sid => { const t = u.terms.find(x => x.sid === sid); if (t) try { t.fit.fit(); } catch {} }; fitSid(u.activeTerm); if (u.termSplit) fitSid(u.activeTermB); } });
+window.addEventListener('resize', () => { for (const p of panes) { if (p.tab !== 'terminal' || !p.srv) continue; const g = TG(S(p.srv), p.k); const fitSid = sid => { const t = g.terms.find(x => x.sid === sid); if (t) try { t.fit.fit(); } catch {} }; fitSid(g.activeTerm); if (g.termSplit) fitSid(g.activeTermB); } });
 
 // ---------- Open a files path in the Terminal tab (cd)
 function openInTerminal(srvId, dir) {
   if (!dir) return;
   const s = servers.find(x => x.id === srvId);
   if (!s || !s.connected) { toast('Not connected', true); return; }
-  const u = S(srvId);
+  const u = curTG(srvId); // the focused pane's tabs: openSrvTab opens the terminal there
   // JSON.stringify → double-quoted path safe for bash/zsh/sh
   u.pendingTermCmd = 'cd ' + JSON.stringify(String(dir));
   openSrvTab(s, 'terminal');
@@ -1040,47 +1127,130 @@ function fpane(srvId, F, onOther) {
   };
   return { node, load };
 }
-async function vFiles(s, u, v) {
+async function vFiles(s, u, v, sec, p) {
+  const fg = FSG(u, p && p.k); // per pane: two panes on one server browse independently
   if (!s.connected) { v.innerHTML = notConn(s); return; }
   const peers = servers.filter(x => x.connected && isSsh(x));
   if (APP.platform === 'desktop') peers.push({ id: '__local', name: 'This device', connType: 'ssh', connected: true });
-  u.f1 ||= {}; u.f2 ||= {};
-  if (u.peer && !peers.find(x => x.id === u.peer)) u.peer = null;
+  if (fg.peer && !peers.find(x => x.id === fg.peer)) fg.peer = null;
   v.innerHTML = `<div class="files"><div class="fbar"><b>Files</b><span class="spacer"></span>
-    ${u.peer ? `<select id="peerSel">${peers.map(x => `<option value="${x.id}" ${x.id === u.peer ? 'selected' : ''}>${esc(x.name || x.host)}</option>`).join('')}</select>` : ''}
-    <button class="sm" id="twoP">${u.peer ? 'Single pane' : '⇄ Two panes'}</button></div><div class="fcols ${u.peer ? 'two' : ''}" id="fcols"></div></div>`;
+    ${fg.peer ? `<select id="peerSel">${peers.map(x => `<option value="${x.id}" ${x.id === fg.peer ? 'selected' : ''}>${esc(x.name || x.host)}</option>`).join('')}</select>` : ''}
+    <button class="sm" id="twoP">${fg.peer ? 'Single pane' : '⇄ Two panes'}</button></div><div class="fcols ${fg.peer ? 'two' : ''}" id="fcols"></div></div>`;
   const cols = $('#fcols', v);
-  const a = fpane(s.id, u.f1, () => b && b.load()); cols.append(a.node); a.load();
+  const a = fpane(s.id, fg.f1, () => b && b.load()); cols.append(a.node); a.load();
   let b = null;
-  if (u.peer) { b = fpane(u.peer, u.f2, () => a.load()); cols.append(b.node); b.load(); }
-  $('#twoP', v).onclick = () => { if (u.peer) { u.peer = null; } else { u.peer = peers.find(x => x.id !== s.id)?.id || s.id; } vFiles(s, u, v); };
-  const ps = $('#peerSel', v); if (ps) ps.onchange = () => { u.peer = ps.value; u.f2 = {}; vFiles(s, u, v); };
+  if (fg.peer) { b = fpane(fg.peer, fg.f2, () => a.load()); cols.append(b.node); b.load(); }
+  $('#twoP', v).onclick = () => { if (fg.peer) { fg.peer = null; } else { fg.peer = peers.find(x => x.id !== s.id)?.id || s.id; } vFiles(s, u, v, sec, p); };
+  const ps = $('#peerSel', v); if (ps) ps.onchange = () => { fg.peer = ps.value; fg.f2 = {}; vFiles(s, u, v, sec, p); };
 }
 // ---------- global shortcuts: Ctrl+T/W/1-9/F for terminals in the focused pane
 document.addEventListener('keydown', e => {
   if (!e.ctrlKey || e.target.closest('input,textarea,select,[contenteditable="true"],.xterm')) return;
   const p = panes[focusPane]; if (!p || p.tab !== 'terminal') { if (e.key === 'f' || e.key === 'F') { if (p && p.tab === 'terminal') { e.preventDefault(); } } return; }
-  const u = S(p.srv); const k = e.key.toLowerCase();
+  if (!p.srv) return; const u = TG(S(p.srv), p.k); const k = e.key.toLowerCase();
   if (k === 't') { e.preventDefault(); u.newT && u.newT(); }
   else if (k === 'w') { e.preventDefault(); const s = servers.find(x => x.id === p.srv); if (u.activeTerm && s) closeTermUndo(s, u, u.activeTerm); }
   else if (k === 'f') { e.preventDefault(); u.search && u.search.open(); }
   else if (/^[1-9]$/.test(e.key)) { const i = +e.key - 1; if (u.terms[i]) { e.preventDefault(); u.activeTerm = u.terms[i].sid; u.redrawTerms && u.redrawTerms(); } }
 });
 function pickList(title, labels, vals) { return new Promise(res => { // chooser: click a row -> vals[i]; shows EVERY option
+  let sec = null; // optional { section } on a label starts a titled group; { tag } adds a right-hand action hint
   const rows = labels.map((l, i) => {
     const main = typeof l === 'string' ? l : (l.main || String(l));
     const sub = typeof l === 'object' && l.sub ? `<div class="pip-sub">${esc(l.sub)}</div>` : '';
-    return `<div class="pickrow" data-i="${i}" role="button" tabindex="0"><span class="pip">${i + 1}</span><div><div class="pip-host">${esc(main)}</div>${sub}</div></div>`;
+    const head = typeof l === 'object' && l.section && l.section !== sec ? `<div class="pick-sec" role="presentation">${esc(sec = l.section)}</div>` : '';
+    const tag = typeof l === 'object' && l.tag ? `<span class="pip-tag">${esc(l.tag)}</span>` : '';
+    return `${head}<div class="pickrow" data-i="${i}" role="button" tabindex="0"><span class="pip">${i + 1}</span><div class="grow" style="min-width:0"><div class="pip-host">${esc(main)}</div>${sub}</div>${tag}</div>`;
   }).join('');
   const m = el(`<div class="modal-bg"><div class="modal" style="width:min(440px,100%)"><header><h3>${esc(title)}</h3></header><div class="body picklist-body">${rows || '<p class="muted" style="padding:12px 16px">Nothing to pick</p>'}</div><footer><span class="spacer"></span><button id="c">Cancel</button></footer></div></div>`);
+  const done = v => { document.removeEventListener('keydown', onKey); m.remove(); res(v); };
+  const choose = i => done(vals[i]);
+  const onKey = e => {
+    if (!document.body.contains(m)) return;
+    if ([...document.querySelectorAll('.modal-bg')].pop() !== m) return;
+    if (e.key === 'Escape') { e.preventDefault(); done(null); return; }
+    if (/^[1-9]$/.test(e.key) && !e.altKey && !e.ctrlKey && !e.metaKey && vals[+e.key - 1] !== undefined) { e.preventDefault(); choose(+e.key - 1); }
+  };
   document.body.append(m); focusModal(m);
-  m.querySelector('#c').onclick = () => { m.remove(); res(null); };
-  const choose = i => { const v = vals[i]; m.remove(); res(v); };
+  document.addEventListener('keydown', onKey);
+  m.querySelector('#c').onclick = () => done(null);
   m.querySelectorAll('.pickrow').forEach(r => {
     r.onclick = () => choose(+r.dataset.i);
     r.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(+r.dataset.i); } };
   });
 }); }
+
+// Terminal Docker control: a pick list that can start / stop / restart / resume in place (the dialog stays open).
+// Row click, Enter or 1–9 still opens a shell (callers start a stopped container first). Use sudo follows CT.run.
+function pickDocker(s, { sudo = false } = {}) {
+  const o = { sudo };
+  return new Promise(async resolve => {
+    let items = [], busy = null;
+    const m = el(`<div class="modal-bg"><div class="modal" style="width:min(520px,100%)"><header><h3>Shell into container</h3></header><div class="body picklist-body"></div><footer><span class="muted small">Enter or 1–9 opens a shell</span><span class="spacer"></span><button type="button" id="c">Cancel</button></footer></div></div>`);
+    const body = m.querySelector('.picklist-body');
+    const done = v => { document.removeEventListener('keydown', onKey, true); m.remove(); resolve(v); };
+    const sectionOf = c => CT.isStopped(c.state) ? 'stopped' : c.state === 'running' ? 'running' : 'paused';
+    const SEC = { running: 'Running', paused: 'Paused / restarting', stopped: 'Stopped' };
+    const PROG = { start: 'Starting', stop: 'Stopping', restart: 'Restarting', unpause: 'Resuming' };
+    const rowSel = name => body.querySelector('.pickrow[data-name="' + CSS.escape(name) + '"]');
+    const draw = (cs, { focusName } = {}) => {
+      const up = cs.filter(c => sectionOf(c) === 'running'), mid = cs.filter(c => sectionOf(c) === 'paused'), down = cs.filter(c => sectionOf(c) === 'stopped');
+      items = [...up, ...mid, ...down];
+      if (!items.length) { body.innerHTML = '<p class="muted" style="padding:12px 16px">No containers on this server</p>'; return; }
+      let last = null;
+      body.innerHTML = items.map((c, i) => {
+        const k = sectionOf(c), n = { running: up, paused: mid, stopped: down }[k].length;
+        const head = k !== last ? `<div class="pick-sec" role="presentation">${SEC[k]} · ${n}</div>` : '';
+        last = k;
+        const isBusy = !!(busy && (busy.id === c.id || busy.name === c.name));
+        const acts = isBusy
+          ? `<span class="pip-busy">${esc(PROG[busy.verb] || 'Working')}…</span>`
+          : CT.pickerActions(c.state).map(([verb, lab]) => `<button type="button" class="sm pip-act" data-i="${i}" data-act="${esc(verb)}" ${busy ? 'disabled' : ''}>${esc(lab)}</button>`).join('');
+        return `${head}<div class="pickrow${isBusy ? ' is-busy' : ''}" role="group" tabindex="-1" data-i="${i}" data-name="${esc(c.name)}" aria-label="${esc(c.name)}, ${esc(c.status || c.state)}">
+          <button type="button" class="pickrow-main" data-i="${i}" ${busy ? 'disabled' : ''} aria-label="${esc('Open a shell in ' + c.name)}"><span class="pip" aria-hidden="true">${i + 1}</span><div class="grow" style="min-width:0"><div class="pip-host">${esc(c.name)}</div><div class="pip-sub">${esc(c.image)}  ·  ${esc(c.status || c.state)}</div></div></button>
+          <div class="pip-acts">${acts}</div></div>`;
+      }).join('');
+      body.querySelectorAll('.pickrow-main').forEach(b => { b.onclick = () => { if (!busy) done(items[+b.dataset.i]); }; });
+      body.querySelectorAll('.pip-act').forEach(b => { b.onclick = ev => { ev.stopPropagation(); act(items[+b.dataset.i], b.dataset.act); }; });
+      const row = focusName && rowSel(focusName); const target = (row && (row.querySelector('.pickrow-main:not([disabled])') || row)) || body.querySelector('.pickrow-main'); target && target.focus && target.focus();
+    };
+    const load = async opts => { draw(await CT.list(s, o), opts); };
+    const act = async (c, verb) => {
+      if (busy || !c) return;
+      const V = { start: 'Start', stop: 'Stop', restart: 'Restart', unpause: 'Resume' }[verb] || verb;
+      if (verb === 'stop' || verb === 'restart') {
+        if (!await UX.confirm({ title: `${V} ${c.name}?`, body: `<p>${V} <b>${esc(c.name)}</b> (<span class="mono">${esc(c.status || c.state)}</span>)?${verb === 'restart' ? ' It will be briefly unavailable.' : ' You can start it again from this list.'}</p>`, ok: V, danger: verb === 'stop' })) {
+          rowSel(c.name)?.querySelector('.pickrow-main')?.focus(); return;
+        }
+      }
+      busy = { id: c.id, name: c.name, verb }; draw(items, { focusName: c.name });
+      try { await CT.run(s, `${verb} ${c.id}`, { timeout: 60000, sudo }); S(s.id).ctAt = 0; }
+      catch (e) { toast(`Couldn't ${verb === 'unpause' ? 'resume' : verb} ${c.name}: ${e.message}`, true); }
+      busy = null;
+      try { await load({ focusName: c.name }); } catch (e) { toast(e.message || String(e), true); }
+    };
+    const onKey = e => {
+      if (!document.body.contains(m)) return;
+      if ([...document.querySelectorAll('.modal-bg')].pop() !== m) return;
+      if (e.key === 'Escape') { e.preventDefault(); done(null); return; }
+      if (/^[1-9]$/.test(e.key) && !e.altKey && !e.ctrlKey && !e.metaKey && !busy && items[+e.key - 1]) { e.preventDefault(); done(items[+e.key - 1]); return; }
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      const rows = [...body.querySelectorAll('.pickrow-main')]; if (!rows.length) return;
+      const cur = document.activeElement && document.activeElement.closest && document.activeElement.closest('.pickrow');
+      const i = cur ? rows.indexOf(cur.querySelector('.pickrow-main')) : -1;
+      const n = e.key === 'ArrowDown' ? Math.min(rows.length - 1, i + 1) : Math.max(0, i < 0 ? 0 : i - 1);
+      if (rows[n]) { e.preventDefault(); rows[n].focus(); }
+    };
+    document.addEventListener('keydown', onKey, true);
+    m.querySelector('#c').onclick = () => done(null);
+    m.addEventListener('click', ev => { if (ev.target === m) done(null); });
+    document.body.append(m);
+    try {
+      await load();
+      if (!items.length) { document.removeEventListener('keydown', onKey, true); m.remove(); toast('No containers on this server', true); resolve(null); }
+    } catch (e) { document.removeEventListener('keydown', onKey, true); m.remove(); toast(e.message || String(e), true); resolve(null); }
+  });
+}
 
 
 /** New folder / new file in the pane's cwd — as root when the pane's Use sudo is on. */
@@ -1088,11 +1258,18 @@ async function newFolder(srvId, F, load) { const n = await prompt2('New folder n
   if (F.useSudo) await ensureSudoForFiles(srvId); await call('fs:mkdir', srvId, pjoin(F.cwd, n), F.useSudo || undefined); load(); }
 async function newFile(srvId, F, load) { const n = await prompt2('New file name'); if (!n) return;
   if (F.useSudo) await ensureSudoForFiles(srvId); await call('fs:write', srvId, pjoin(F.cwd, n), '', F.useSudo || undefined); load(); }
-/** Make sure the connection has a sudo (or login) password before a sudo file op. */
+/** Make sure we can run sudo before a sudo file / terminal op. If sudo -n works (NOPASSWD or a cached
+ *  timestamp), never prompt and never use a saved password. Only ask when a password is required. */
 async function ensureSudoForFiles(srvId) {
   const s = servers.find(x => x.id === srvId);
   if (!s) throw new Error('Server not found');
-  if (s.has_sudoPassword || s.has_password) return;
+  const u = S(srvId);
+  if (u.sudoNopass) return;
+  if (s.connected) {
+    const nopass = await quietCall('sudo:nopass', srvId).catch(() => false);
+    if (nopass) { u.sudoNopass = true; return; }
+  }
+  if (s.has_sudoPassword || s.has_password) return; // backend uses the saved password only if sudo -n failed
   const pw = await prompt2(`sudo password for ${s.username || 'this user'} (needed for Use sudo)`, '', true);
   if (pw == null || pw === '') throw new Error('sudo password required — save one on the connection, or enter it now');
   await call('servers:save', { id: s.id, sudoPassword: pw });
@@ -1111,32 +1288,37 @@ function vForwards(s, u, v) {
   const fw = s.forwards || [];
   const stat = id => s.fwdStatus?.find(x => x.id === id) || { active: false };
   const pubNote = APP.hostNet ? ' · any PC port works (host networking)' : APP.fwdPorts ? ` · PC port must be published by the container (${fmtPorts(APP.fwdPorts)}); add -p mappings and set UC_FWD_PORTS for others` : '';
-  v.innerHTML = `<div class="card"><div class="card-title grow">Port forwards <span class="muted">· "PC listens" puts a server port at localhost:port on this PC · "Server listens" puts a PC port on the server${esc(pubNote)}</span></div>
-    <table class="list"><thead><tr><th>Name</th><th>Direction</th><th>Server host</th><th>Server port</th><th>PC host</th><th>PC port</th><th>Auto</th><th>Status</th><th></th></tr></thead><tbody>
-    ${fw.map((f, i) => { const a = stat(f.id); const remote = f.dir === 'remote'; return `<tr data-i="${i}"><td><input data-k="name" value="${esc(f.name)}"></td>
-      <td><select data-k="dir" ${f.builtin ? 'disabled' : ''}><option value="local" ${!remote ? 'selected' : ''}>PC listens</option><option value="remote" ${remote ? 'selected' : ''}>Server listens</option></select></td>
-      <td><input data-k="remoteHost" value="${esc(f.remoteHost)}" title="${remote ? 'Where the server listens' : 'Server-side target'}"></td><td style="width:min(100px,100%)"><input data-k="remotePort" type="number" value="${f.remotePort}"></td>
-      <td style="width:min(130px,100%)"><input data-k="localHost" value="${esc(f.localHost || '127.0.0.1')}" ${remote ? '' : 'disabled'} title="PC-side target (Server listens only)"></td><td style="width:min(100px,100%)"><input data-k="localPort" type="number" value="${f.localPort}"></td>
-      <td><input type="checkbox" data-k="auto" ${f.auto ? 'checked' : ''} title="Start when connecting"></td>
-      <td>${a.active ? `<span class="pill ok">● On${a.conns ? ' · ' + a.conns : ''}</span>` : '<span class="pill">Off</span>'}</td>
-      <td class="nowrap right">${a.active ? `${!remote ? `<a href="#" data-open="${f.localPort}">open</a>` : ''} <button class="sm" data-stop="${f.id}">Stop</button>` : `<button class="sm primary" data-start="${i}" ${s.connected ? '' : 'disabled'}>Start</button>`} ${f.builtin ? '' : `<button class="sm danger" data-del="${i}" aria-label="Remove forward ${esc(f.name)}" title="Remove (undo for a few seconds)">✕</button>`}</td></tr>`; }).join('') || `<tr><td colspan="9" class="fw-empty"></td></tr>`}
-    </tbody></table><div class="row" style="margin-top:12px"><button class="sm" id="addF">+ Add forward</button><span class="spacer"></span><span class="muted small">Edits save automatically · remote listens need AllowTcpForwarding in sshd_config</span></div></div>`;
+  const row = (f, i) => { const a = stat(f.id); const remote = f.dir === 'remote';
+    return `<article class="fw-row" data-i="${i}">
+      <label class="fw-field fw-name"><span>Name</span><input data-k="name" value="${esc(f.name)}" aria-label="Name"></label>
+      <label class="fw-field"><span>Direction</span><select data-k="dir" ${f.builtin ? 'disabled' : ''} aria-label="Direction"><option value="local" ${!remote ? 'selected' : ''}>PC listens</option><option value="remote" ${remote ? 'selected' : ''}>Server listens</option></select></label>
+      <label class="fw-field"><span>Server host</span><input data-k="remoteHost" value="${esc(f.remoteHost)}" aria-label="Server host" title="${remote ? 'Where the server listens' : 'Server-side target'}"></label>
+      <label class="fw-field fw-port"><span>Server port</span><input data-k="remotePort" type="number" value="${f.remotePort}" aria-label="Server port"></label>
+      <label class="fw-field"><span>PC host</span><input data-k="localHost" value="${esc(f.localHost || '127.0.0.1')}" ${remote ? '' : 'disabled'} aria-label="PC host" title="PC-side target (Server listens only)"></label>
+      <label class="fw-field fw-port"><span>PC port</span><input data-k="localPort" type="number" value="${f.localPort}" aria-label="PC port"></label>
+      <label class="fw-field fw-auto"><span>Auto</span><input type="checkbox" data-k="auto" ${f.auto ? 'checked' : ''} title="Start when connecting" aria-label="Start when connecting"></label>
+      <div class="fw-status"><span>Status</span>${a.active ? `<span class="pill ok">● On${a.conns ? ' · ' + a.conns : ''}</span>` : '<span class="pill">Off</span>'}</div>
+      <div class="fw-actions">${a.active ? `${!remote ? `<a href="#" data-open="${f.localPort}">open</a>` : ''} <button class="sm" data-stop="${f.id}">Stop</button>` : `<button class="sm primary" data-start="${i}" ${s.connected ? '' : 'disabled'}>Start</button>`} ${f.builtin ? '' : `<button class="sm danger" data-del="${i}" aria-label="Remove forward ${esc(f.name)}" title="Remove (undo for a few seconds)">✕</button>`}</div>
+    </article>`; };
+  v.innerHTML = `<div class="card fw-view"><div class="card-title grow">Port forwards <span class="muted">· "PC listens" puts a server port at localhost:port on this PC · "Server listens" puts a PC port on the server${esc(pubNote)}</span></div>
+    <div class="fw-list">${fw.length ? `<div class="fw-head" aria-hidden="true"><span>Name</span><span>Direction</span><span>Server host</span><span>Server port</span><span>PC host</span><span>PC port</span><span>Auto</span><span>Status</span><span></span></div>` : ''}${fw.map(row).join('') || '<div class="fw-empty"></div>'}</div>
+    <div class="row fw-addbar"><button class="sm" id="addF">+ Add forward</button><span class="spacer"></span><span class="muted small">Edits save automatically · remote listens need AllowTcpForwarding in sshd_config</span></div></div>`;
   const persist = async () => { await call('servers:forwards', s.id, fw); };
   const fe = v.querySelector('.fw-empty'); if (fe) fe.append(UX.empty({ compact: true, ico: 'xfer', title: 'No port forwards yet', text: 'Reach a service on the server (a database, a web app) at localhost on this PC — or publish a PC port on the server.', actions: [{ label: 'Add forward', primary: true, ico: 'plus', run: () => $('#addF', v).click() }] }));
-  v.querySelectorAll('[data-k]').forEach(inp => inp.onchange = () => { const f = fw[inp.closest('tr').dataset.i]; f[inp.dataset.k] = inp.type === 'checkbox' ? inp.checked : inp.value;
-    if (inp.dataset.k === 'dir') { inp.closest('tr').querySelector('[data-k="localHost"]').disabled = f.dir !== 'remote'; }
+  v.querySelectorAll('[data-k]').forEach(inp => inp.onchange = () => { const f = fw[inp.closest('[data-i]').dataset.i]; f[inp.dataset.k] = inp.type === 'checkbox' ? inp.checked : inp.value;
+    if (inp.dataset.k === 'dir') { inp.closest('[data-i]').querySelector('[data-k="localHost"]').disabled = f.dir !== 'remote'; }
     persist(); });
   v.querySelectorAll('[data-start]').forEach(b => b.onclick = async () => { const f = fw[b.dataset.start];
     if (f.dir !== 'remote') { const c = await uc.call('fwd:check', f.localPort); if (!c.free) return toast(`Port ${f.localPort} is already in use on this PC, pick another PC port`, true); }
     await call('fwd:start', s.id, f); refresh(); });
   v.querySelectorAll('[data-stop]').forEach(b => b.onclick = async () => { await call('fwd:stop', s.id, b.dataset.stop); refresh(); });
-  v.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { const k = +b.dataset.del, f = fw[k], tr = b.closest('tr');
+  v.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { const k = +b.dataset.del, f = fw[k], tr = b.closest('[data-i]');
     UX.undoable({ msg: `Removed forward ${f.name || f.localPort}`, srv: s.id, tab: 'forwards',
       apply: () => { tr.classList.add('row-gone'); tr.setAttribute('aria-hidden', 'true'); tr.querySelectorAll('button, input, select, a').forEach(x => x.tabIndex = -1); },
       commit: async () => { if (s.connected) await uc.call('fwd:stop', s.id, f.id).catch(() => {}); const j = fw.indexOf(f); if (j >= 0) fw.splice(j, 1); await persist(); refresh(); },
       revert: () => { tr.classList.remove('row-gone'); tr.removeAttribute('aria-hidden'); tr.querySelectorAll('button, input, select, a').forEach(x => x.removeAttribute('tabindex')); } }); });
   v.querySelectorAll('[data-open]').forEach(a => a.onclick = e => { e.preventDefault(); if (a._busy) return; a._busy = true; setTimeout(() => a._busy = false, 1200); window.open('http://localhost:' + a.dataset.open + '/'); });
-  $('#addF').onclick = async () => { // pick the lowest free port — in Docker, from the published pool so it just works
+  $('#addF', v).onclick = async () => { // pick the lowest free port — in Docker, from the published pool so it just works
     let lp = (APP.fwdPorts || []).find(p => !fw.some(f => +f.localPort === p)); if (!lp) { lp = 3000; while (fw.some(f => +f.localPort === lp)) lp++; }
     fw.push({ id: 'f' + Date.now(), name: 'New forward', remoteHost: '127.0.0.1', remotePort: lp, localPort: lp, auto: false }); await persist(); refresh(); };
 }
@@ -1160,30 +1342,34 @@ async function vHistory(s, u, v) {
 // ---------- Add / edit server
 function editServer(s = {}) {
   const auth = s.auth || 'password', ct = s.connType || 'ssh';
+  const SERIAL_NA = ON_MOBILE ? ((window.UC_MOBILE.platform === 'ios') ? 'Serial isn\'t available on iPhone or iPad: iOS doesn\'t let apps open USB or Bluetooth serial ports. Use the desktop app.' : 'Serial isn\'t available in the Android app yet. Use the desktop app for USB or Bluetooth serial.') : '';
   const canTelnet = !ON_MOBILE, canSerial = !ON_MOBILE && APP.platform !== 'web', canLocal = !ON_MOBILE, canScan = !ON_MOBILE;
   const jumps = servers.filter(x => x.id !== s.id && isSsh(x) && !x.quick);
   const groupList = [...new Set(servers.map(x => x.group).filter(Boolean))];
   const m = el(`<div class="modal-bg"><div class="modal"><header><h3>${s.id ? `Edit connection` : `Add connection`}</h3></header><div class="body">
     <label class="field"><span>Name</span><input id="n" placeholder="Home server" value="${esc(s.name)}"></label>
     ${canTelnet || canSerial || canLocal ? `<div class="seg" style="margin-bottom:12px;flex-wrap:wrap"><button data-c="ssh">SSH</button>${canTelnet ? '<button data-c="telnet">Telnet</button><button data-c="raw">Raw TCP</button>' : ''}${canSerial ? '<button data-c="serial">Serial</button>' : ''}${canLocal ? '<button data-c="local">Local shell</button>' : ''}</div>` : ''}
+    ${ON_MOBILE ? `<div class="seg mob-ct" style="margin-bottom:6px"><button data-c="ssh" class="active">SSH</button><button type="button" id="serNa" disabled aria-disabled="true" title="${esc(SERIAL_NA)}">Serial</button></div><p class="muted small" id="serNaT" style="margin:0 0 12px">${esc(SERIAL_NA)}</p>` : ''}
     <div id="ctLoc" class="hidden"><p class="muted small" style="margin-bottom:12px">A terminal on ${APP.platform === 'web' ? 'the machine running this Docker app' : 'this device'} — no server needed. Commands only (no full-screen apps like vim).</p></div>
     <div id="ctNet"><div class="row"><label class="field grow"><span>Host / IP</span><input id="h" placeholder="192.168.1.20" value="${esc(s.host)}"></label><label class="field" style="width:min(90px,100%)"><span>Port</span><input id="p" type="number" value="${s.port || 22}"></label></div>
-    <div class="row" style="margin:-4px 0 12px">${canScan ? '<button class="sm" id="scan">Find on my network</button>' : ''}${APP.platform === 'desktop' && !s.id ? '<button class="sm" id="impSsh">Import ~/.ssh/config</button>' : ''}</div></div>
+    <div class="row" style="margin:-4px 0 12px">${canScan ? '<button class="sm" id="scan">Find on my network</button>' : ''}${!s.id ? `<button class="sm" id="impSsh">${APP.platform === 'desktop' ? 'Import ~/.ssh/config' : APP.platform === 'web' ? 'Import ssh config file…' : 'Paste ssh config…'}</button>` : ''}</div></div>
     <div id="ctSer" class="hidden"><div class="row"><label class="field grow"><span>Serial port</span><select id="sp"><option value="">loading…</option></select></label>
       <label class="field" style="width:min(130px,100%)"><span>Baud</span><select id="bd">${[300, 1200, 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map(b => `<option ${b === (s.baudRate || 115200) ? 'selected' : ''}>${b}</option>`).join('')}</select></label></div>
       <div class="row" style="margin:-4px 0 12px"><button class="sm" id="spr">⟳ Refresh ports</button><span class="muted small">USB and paired Bluetooth devices appear as COM/serial ports</span></div></div>
     <div id="ctSsh">
     <div class="msec">Sign in</div>
     <label class="field"><span>Username</span><input id="u" value="${esc(s.username)}"></label>
-    <div class="seg" style="margin-bottom:12px"><button data-a="password">Password</button><button data-a="key">SSH key</button><button data-a="keypass">Key + password</button></div>
+    <div class="seg" style="margin-bottom:12px"><button data-a="password">Password</button><button data-a="key">SSH key</button><button data-a="keypass">Key + password</button>${APP.platform !== 'mobile' ? '<button data-a="agent" title="Keys loaded in ssh-agent or Pageant">Agent</button>' : ''}</div>
+    <p id="agN" class="small muted hidden" style="margin:-4px 0 12px">Signs in with the keys loaded in your SSH agent: <code>ssh-agent</code> (SSH_AUTH_SOCK), the Windows OpenSSH agent, or Pageant. ${APP.platform === 'web' ? 'In Docker, mount the agent socket and set SSH_AUTH_SOCK.' : ''}</p>
     <div id="pw"><label class="field"><span>Password</span><input id="pass" type="password" placeholder="${s.has_password ? '•••••• saved (leave blank to keep)' : ''}"></label></div>
-    <div id="ky"><label class="field"><span>Private key ${s.keyName ? '· ' + esc(s.keyName) : ''}</span><textarea id="key" rows="4" class="mono" placeholder="${s.has_privateKey ? 'Key saved (leave blank to keep). ' : ''}Paste -----BEGIN OPENSSH PRIVATE KEY----- …"></textarea></label>
+    <div id="ky"><label class="field"><span>Private key ${s.keyName ? '· ' + esc(s.keyName) : ''}</span><div id="kv"></div><textarea id="key" rows="4" class="mono" placeholder="${s.has_privateKey ? 'Key saved (leave blank to keep). ' : ''}Paste -----BEGIN OPENSSH PRIVATE KEY----- …"></textarea></label>
       <div class="row" style="margin:-4px 0 12px"><button class="sm" id="pick">Choose key file…</button><span class="muted small" id="kn"></span></div>
       <label class="field"><span>Key passphrase (optional)</span><input id="pp" type="password" placeholder="${s.has_passphrase ? '•••••• saved' : ''}"></label></div>
     <div id="ctAdv"><div class="msec">Advanced</div>
     <div class="row"><label class="field grow"><span>Group</span><input id="grp" list="grps" placeholder="e.g. home" value="${esc(s.group || '')}"><datalist id="grps">${groupList.map(g => `<option value="${esc(g)}">`).join('')}</datalist></label>
     <label class="field grow"><span>MAC address (Wake-on-LAN)</span><input id="mac" placeholder="AA:BB:CC:DD:EE:FF" value="${esc(s.mac || '')}"></label></div>
-    <label class="field"><span>Jump host (reach this server through another connection)</span><select id="jh"><option value="">None</option>${jumps.map(j => `<option value="${j.id}" ${s.jumpId === j.id ? 'selected' : ''}>${esc(j.name || j.host)}</option>`).join('')}</select></label></div>
+    <label class="field"><span>Jump host (reach this server through another connection)</span><select id="jh"><option value="">None</option>${jumps.map(j => `<option value="${j.id}" ${s.jumpId === j.id ? 'selected' : ''}>${esc(j.name || j.host)}</option>`).join('')}</select></label>
+    <label class="row small" style="gap:6px;margin:4px 0 8px"><input type="checkbox" id="arc" ${s.autoReconnect === false ? '' : 'checked'}> Reconnect automatically if the connection drops (SSH)</label></div>
     <div class="msec">Admin</div>
     <label class="field"><span>sudo password (optional)</span><input id="spw" type="password" placeholder="${s.has_sudoPassword ? '•••••• saved (leave blank to keep)' : 'Leave blank to use your login password'}"></label>
     <p class="muted small">Passwords and keys are encrypted on this device and never leave it. With "Key + password" the key is tried first and the password is the fallback.</p>
@@ -1217,14 +1403,17 @@ function editServer(s = {}) {
       }
     } catch (e) { toast(e.message, true); } finally { sc.disabled = false; sc.textContent = 'Find on my network'; } };
   const imp = m.querySelector('#impSsh'); if (imp) imp.onclick = async () => {
-    try { const list = await uc.call('servers:importSsh');
-      if (!list.length) return toast('No usable hosts found in ~/.ssh/config', true);
+    try { const list = APP.platform === 'desktop' ? await uc.call('servers:importSsh') : await KEYS.configText().then(t => t == null ? null : SSHCONFIG.parseSshConfig(t));
+      if (list === null) return;
+      if (!list.length) return toast('No usable hosts found in that ssh config', true);
       const picks = await pickChecks(list.map(x => `${x.name}  ·  ${x.username ? x.username + '@' : ''}${x.host}:${x.port}${x.keyName ? '  ·  ' + x.keyName : ''}`), list.map((_, i) => i));
-      for (const i of picks || []) { const x = list[i]; await uc.call('servers:save', { name: x.name, host: x.host, port: x.port, username: x.username, auth: x.privateKey ? 'key' : 'password', privateKey: x.privateKey || '', keyName: x.keyName, connType: 'ssh' }); }
+      for (const i of picks || []) { const x = list[i]; await uc.call('servers:save', { name: x.name, host: x.host, port: x.port, username: x.username, auth: x.privateKey ? 'key' : 'password', privateKey: x.privateKey || '', keyName: x.privateKey ? x.keyName : '', connType: 'ssh' }); }
+      if (picks && picks.length && APP.platform !== 'desktop' && list.some(x => x.identityFile)) toast('Key files can\'t be read from here — add each key in the connection (or SSH keys in Settings)');
       if (picks && picks.length) { toast(`Imported ${picks.length} connection(s)`); m.remove(); refresh(); }
     } catch (e) { toast(e.message, true); } };
   const setA = x => { a = x; m.querySelectorAll('[data-a]').forEach(b => b.classList.toggle('active', b.dataset.a === x));
-    m.querySelector('#pw').classList.toggle('hidden', x === 'key'); m.querySelector('#ky').classList.toggle('hidden', x === 'password'); };
+    m.querySelector('#pw').classList.toggle('hidden', x === 'key' || x === 'agent'); m.querySelector('#ky').classList.toggle('hidden', x === 'password' || x === 'agent'); m.querySelector('#agN')?.classList.toggle('hidden', x !== 'agent'); };
+  if (typeof KEYS !== 'undefined') KEYS.editServer(m, s);
   m.querySelectorAll('[data-a]').forEach(b => b.onclick = () => setA(b.dataset.a)); setA(auth);
   async function ports() { const sel = m.querySelector('#sp'); sel.innerHTML = '<option value="">loading…</option>';
     try { const l = await uc.call('serial:list'); sel.innerHTML = (s.serialPath ? '' : '<option value="">choose…</option>') + l.map(p => `<option value="${esc(p.path)}" ${p.path === s.serialPath ? 'selected' : ''}>${esc(p.name)}</option>`).join('') || '<option value="">no ports found</option>'; }
@@ -1235,8 +1424,8 @@ function editServer(s = {}) {
   const val = () => ({ id: s.id, hostKey: hk, connType: ctype, name: m.querySelector('#n').value.trim(), host: m.querySelector('#h').value.trim(), port: m.querySelector('#p').value,
     serialPath: m.querySelector('#sp')?.value, baudRate: +m.querySelector('#bd')?.value || 115200,
     username: m.querySelector('#u').value.trim(), auth: a, keyName,
-    group: m.querySelector('#grp')?.value.trim() || '', mac: m.querySelector('#mac')?.value.trim() || '', jumpId: m.querySelector('#jh')?.value || '',
-    password: m.querySelector('#pass').value, privateKey: m.querySelector('#key').value.trim() ? m.querySelector('#key').value.trim() + '\n' : '', passphrase: m.querySelector('#pp').value,
+    group: m.querySelector('#grp')?.value.trim() || '', mac: m.querySelector('#mac')?.value.trim() || '', jumpId: m.querySelector('#jh')?.value || '', autoReconnect: m.querySelector('#arc') ? m.querySelector('#arc').checked : true,
+    keyId: (a === 'key' || a === 'keypass') && m.querySelector('#kvs')?.value || undefined, password: m.querySelector('#pass').value, privateKey: m.querySelector('#key').value.trim() ? m.querySelector('#key').value.trim() + '\n' : '', passphrase: m.querySelector('#pp').value,
     sudoPassword: m.querySelector('#spw').value });
   m.querySelector('#c').onclick = () => m.remove();
   m.querySelector('#t').onclick = async () => { const tr = m.querySelector('#tr'); tr.innerHTML = '<span class="pill">Testing…</span>';
@@ -1259,7 +1448,10 @@ function editServer(s = {}) {
     if (ctype === 'ssh' && (!v.host || !v.username)) return toast('Host and username are required', true);
     if ((ctype === 'telnet' || ctype === 'raw') && !v.host) return toast('Host is required', true);
     if (ctype === 'serial' && !v.serialPath) return toast('Pick a serial port', true);
-    if (!v.name) v.name = ctype === 'serial' ? v.serialPath : v.host; panes[focusPane].srv = await call('servers:save', v); m.remove(); refresh(); };
+    if (!v.name) v.name = ctype === 'serial' ? v.serialPath : v.host;
+    try { panes[focusPane].srv = await uc.call('servers:save', v); }
+    catch (e) { if (typeof EXTRAS !== 'undefined' && EXTRAS.isSecretsErr(e.message)) return EXTRAS.securityDialog('Choose how to protect passwords, then save again.'); return toast(friendlyErr(e), true); }
+    m.remove(); refresh(); };
   if (s.id) m.querySelector('#del').onclick = async () => { if (!await confirmDeleteServer(s)) return; S(s.id).userClosed = true; await call('servers:delete', s.id); delete st[s.id]; panes.forEach(p => { if (p.srv === s.id) p.srv = null; }); m.remove(); refresh(); };
 }
 // ---------- quick connect (one-off, never saved) + app settings
@@ -1294,6 +1486,7 @@ function settingsDialog() {
     <p class="muted small">App theme colours the whole UI (including Solarized, Dracula and Monokai). Picking an app theme also matches the terminal; you can still override the terminal below. Both save on this device.</p></div>
     <footer><span class="spacer"></span><button class="primary" id="o">Done</button></footer></div></div>`);
   UX.settingsExtras(m);
+  if (typeof EXTRAS !== 'undefined') EXTRAS.settings(m); if (typeof KEYS !== 'undefined') KEYS.settings(m);
   document.body.append(m); focusModal(m);
   m.querySelector('#th').onchange = e => {
     applyTheme(e.target.value);
@@ -1306,7 +1499,7 @@ function settingsDialog() {
 }
 const applyTermTheme = name => { localStorage.setItem('uc.ttheme', name); const t = termTheme();
   document.documentElement.style.setProperty('--tbg', t.background); // the .termhost frame follows the theme
-  for (const id in st) for (const x of st[id].terms || []) { try { x.term.options.theme = t; x.term.refresh(0, x.term.rows - 1); } catch {} } };
+  for (const id in st) for (const x of allTerms(st[id])) { try { x.term.options.theme = t; x.term.refresh(0, x.term.rows - 1); } catch {} } };
 $('#addSrv').onclick = () => editServer();
 $('#quickB').onclick = () => quickDialog();
 $('#setB').onclick = () => settingsDialog();

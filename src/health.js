@@ -160,7 +160,7 @@ function vHealth(s, u, v) {
       ${h ? `<p class="muted small" style="margin:0 0 8px">Checked at ${new Date(h.at).toLocaleTimeString('en-GB')}${h.privileged ? ' · used passwordless sudo for read-only details' : ' · no root or passwordless sudo, so some checks are limited'}</p>
       <div class="hlist">${h.items.map(i => `<details class="hitem ${i.status}"><summary><span class="hs ${i.status}">${H_LABEL[i.status]}</span><b>${esc(i.title)}</b><span class="muted small hsum">${esc(i.summary)}</span></summary>${i.details.length ? `<ul class="mono small">${i.details.map(d => `<li>${esc(d)}</li>`).join('')}</ul>` : '<p class="muted small">No details.</p>'}</details>`).join('')}</div>`
       : u.healthBusy ? '' : '<p class="muted">Checks open ports, firewall, pending updates, reboot, Docker images, SSH login settings, disk/inode space and failed services.</p>'}</div>`;
-    $('#hRun').onclick = run; $('#hRef').onclick = refreshLists; };
+    $('#hRun', v).onclick = run; $('#hRef', v).onclick = refreshLists; };
   const run = async () => { u.healthBusy = true; draw();
     try { const r = await uc.call('exec', s.id, HEALTH_SCRIPT, 150000); u.health = { ...parseHealth(r.out || ''), at: Date.now() }; }
     catch (e) { toast('Health check failed: ' + e.message, true); }

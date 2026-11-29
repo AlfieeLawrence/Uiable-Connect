@@ -16,13 +16,17 @@ const UI_JOB = (url, ver, user = '', opts = {}) => {
   const port = Math.max(1, Math.min(65535, parseInt(opts.port, 10) || 8080));
   const bind = opts.bind === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1';
   const adminUser = String(opts.adminUser || '').replace(/[^A-Za-z0-9_.\-@]/g, '').slice(0, 64);
-  const adminPassB64 = opts.adminPass ? Buffer.from(String(opts.adminPass), 'utf8').toString('base64') : '';
+  const adminPassB64 = opts.adminPass ? (typeof Buffer !== 'undefined' ? Buffer.from(String(opts.adminPass), 'utf8').toString('base64') : btoa(unescape(encodeURIComponent(String(opts.adminPass))))) : '';
+  // U4: the release zip must match the SHA-256 from the release's checksums.txt, or nothing is installed.
+  const sha = String(opts.sha256 || '').toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(sha)) throw new Error('No verified checksum for this Uiable release, so it will not be installed');
   return `#!/bin/sh
 # Uiable Connect: install/update Uiable ${ver}. Runs as root. Never removes the uiable-data volume.
 set -eu
 D=${UI_DIR}; URL='${url.replace(/'/g, '')}'; SSHUSER='${String(user).replace(/[^A-Za-z0-9._-]/g, '')}'
 PORT=${port}; BIND='${bind}'
 ADMIN_USER='${adminUser}'; ADMIN_PASS_B64='${adminPassB64}'
+SHA256='${sha}'
 echo "==> Checking Docker"
 if ! command -v docker >/dev/null 2>&1; then
   echo "==> Docker isn't installed: installing it first"
@@ -54,6 +58,14 @@ fi
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 echo "==> Downloading $URL"
 if command -v curl >/dev/null 2>&1; then curl -fL --retry 2 -o "$T/u.zip" "$URL"; else wget -O "$T/u.zip" "$URL"; fi
+echo "==> Verifying SHA-256 against the release's checksums.txt"
+if command -v sha256sum >/dev/null 2>&1; then GOT=$(sha256sum "$T/u.zip" | cut -d' ' -f1)
+elif command -v shasum >/dev/null 2>&1; then GOT=$(shasum -a 256 "$T/u.zip" | cut -d' ' -f1)
+elif command -v openssl >/dev/null 2>&1; then GOT=$(openssl dgst -sha256 "$T/u.zip" | sed 's/.*= *//')
+elif command -v busybox >/dev/null 2>&1; then GOT=$(busybox sha256sum "$T/u.zip" | cut -d' ' -f1)
+else echo "ERROR: no sha256sum, shasum, openssl or busybox to verify the download; refusing to install"; exit 17; fi
+if [ "$GOT" != "$SHA256" ]; then echo "ERROR: checksum mismatch for the Uiable download (expected $SHA256, got $GOT). Nothing was installed."; exit 16; fi
+echo "==> Checksum OK ($GOT)"
 mkdir -p "$T/x"
 if command -v unzip >/dev/null 2>&1; then unzip -q "$T/u.zip" -d "$T/x"
 elif command -v busybox >/dev/null 2>&1 && busybox unzip -h >/dev/null 2>&1; then busybox unzip -q "$T/u.zip" -d "$T/x"
@@ -148,6 +160,7 @@ async function uiInstallButton(s, u, pill) {
 async function uiInstallRun(s, u) {
   let i; try { i = await uiInstallState(s, u); } catch (e) { return toast(e.message, true); }
   const L = i.latest; if (!L || !L.url) return toast("Couldn't find the latest Uiable release on GitHub", true);
+  if (!L.sha256) return toast((L.checksumError || "This Uiable release has no checksum") + ' — install refused for safety.', true);
   const update = i.installed;
   const curPort = String(parseInt(i.port, 10) || 8080);
   const curBind = i.bind === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1';
@@ -234,7 +247,7 @@ async function uiInstallProgress(s, u, i, L, update, needPw, opts) {
     const q = x => "'" + x.replace(/'/g, "'\\''") + "'";
     try {
       await uc.call('exec', s.id, `mkdir -p -m 700 ${q(dir)} && chmod 700 ${q(dir)} && rm -f ${q(out)}`, 15000);
-      await uc.call('fs:write', s.id, job, UI_JOB(L.url, L.version, s.username, opts));
+      await uc.call('fs:write', s.id, job, UI_JOB(L.url, L.version, s.username, { ...opts, sha256: L.sha256 }));
       const run = `nohup sh -c 'sh ${job.replace(/'/g, '')} ; echo "@@EXIT $?"' > ${q(out)} 2>&1 < /dev/null &`;
       const r = i.priv === 'root' ? await uc.call('exec', s.id, run, 30000)
         : i.priv === 'nopass' ? await uc.call('exec', s.id, `sudo -n sh -c ${q(run)}`, 30000)

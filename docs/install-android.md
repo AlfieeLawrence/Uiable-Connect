@@ -45,9 +45,16 @@ Icons come from `build/icon.png` (`cd mobile && npm run assets` to regenerate).
 - Touch layout shared with iOS (drawer, tabs, terminal accessory keys)  
 - Encrypted **.ucbackup** import/export shared with desktop and Docker  
 
+## Background forwards, jump hosts and sign-in prompts
+
+- Port forwards keep running when you switch apps. While one is active you'll see a "port forwards active" notification; it goes away when the last forward stops.
+- **Remote forwards** (server port → your phone or LAN) and **jump hosts** (one hop) are supported.
+- If a server asks for a one-time code or Duo response, Connect shows the question in a dialog; the saved password only answers password prompts.
+- **Serial** isn't supported in the Android app yet.
+
 ## Tips
 
-- Keep the app in the foreground while using port forwards if you rely on them  
+- If forwards drop in the background, exclude Uiable Connect from battery optimisation  
 - For huge file transfers, desktop SFTP is more comfortable  
 
 ## Next
